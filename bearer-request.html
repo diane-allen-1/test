@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bearer Request</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 800px; margin: 2rem auto; padding: 0 1rem; }
+    label { display: block; margin-top: .75rem; font-weight: 600; }
+    input, select, textarea { width: 100%; padding: .4rem; box-sizing: border-box; font-family: monospace; }
+    button { margin-top: 1rem; padding: .5rem 1.2rem; cursor: pointer; }
+    pre { background: #f4f4f4; padding: 1rem; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+    #status { margin-top: 1rem; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>Bearer Request</h1>
+
+  <label for="url">URL</label>
+  <input id="url" type="text" placeholder="https://api.example.com/endpoint">
+
+  <label for="token">Bearer token</label>
+  <input id="token" type="password" placeholder="eyJhbGciOi...">
+
+  <label for="method">Method</label>
+  <select id="method">
+    <option>GET</option>
+    <option>POST</option>
+    <option>PUT</option>
+    <option>PATCH</option>
+    <option>DELETE</option>
+  </select>
+
+  <label for="body">Body (JSON, optional)</label>
+  <textarea id="body" rows="5" placeholder='{"key": "value"}'></textarea>
+
+  <button id="send">Send</button>
+
+  <div id="status"></div>
+  <pre id="output"></pre>
+
+  <script>
+    document.getElementById('send').addEventListener('click', async () => {
+      const url = document.getElementById('url').value.trim();
+      const token = document.getElementById('token').value.trim();
+      const method = document.getElementById('method').value;
+      const body = document.getElementById('body').value.trim();
+      const status = document.getElementById('status');
+      const output = document.getElementById('output');
+
+      status.textContent = 'Loading...';
+      output.textContent = '';
+
+      const options = {
+        method,
+        headers: { 'Authorization': `Bearer ${token}` }
+      };
+      if (body && method !== 'GET') {
+        options.headers['Content-Type'] = 'application/json';
+        options.body = body;
+      }
+
+      try {
+        const res = await fetch(url, options);
+        status.textContent = `${res.status} ${res.statusText}`;
+        const text = await res.text();
+        try {
+          output.textContent = JSON.stringify(JSON.parse(text), null, 2);
+        } catch {
+          output.textContent = text;
+        }
+      } catch (err) {
+        status.textContent = 'Request failed';
+        output.textContent = String(err);
+      }
+    });
+  </script>
+</body>
+</html>

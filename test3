@@ -1,0 +1,63 @@
+(() => {
+  const btn = document.createElement("button");
+  btn.textContent = "Download support bundle";
+  btn.style.cssText = "position:fixed;top:10px;right:10px;z-index:99999;padding:10px";
+
+  btn.onclick = async () => {
+    const token = prompt("Admin bearer token:");
+    const id = prompt("Support bundle ID:");
+    if (!token || !id) return;
+
+    let handle;
+    try {
+      handle = await window.showSaveFilePicker({
+        suggestedName: `support-bundle-${id}.zip`,
+        types: [{
+          description: "ZIP archive",
+          accept: { "application/zip": [".zip"] }
+        }]
+      });
+    } catch {
+      return; // user cancelled
+    }
+
+    const writable = await handle.createWritable();
+
+    try {
+      const res = await fetch(
+        `/artifactory/api/system/support/bundle/${encodeURIComponent(id)}/archive`,
+        {
+          credentials: "omit",
+          headers: {
+            "Authorization": `Bearer ${token}`,
+            "Accept": "application/zip, application/octet-stream, */*"
+          }
+        }
+      );
+
+      if (!res.ok) {
+        await writable.abort();
+        console.error("HTTP", res.status, await res.text().catch(() => ""));
+        return;
+      }
+
+      const reader = res.body.getReader();
+      let total = 0;
+
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        await writable.write(value);
+        total += value.byteLength;
+      }
+
+      await writable.close();
+      console.log(`Saved ${total} bytes`);
+    } catch (e) {
+      await writable.abort().catch(() => {});
+      console.error(e);
+    }
+  };
+
+  document.body.appendChild(btn);
+})();

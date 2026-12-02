@@ -1,0 +1,248 @@
+(async () => {
+  const BASE = location.origin;
+  const T = prompt("jfrt admin Bearer:");
+  if (!T) return;
+
+  const REPO_FILTER = (prompt("Docker repo key (blank = all):") || "").trim();
+  const MAX_IMAGES = Number(prompt("Max image configs to inspect:", "50")) || 50;
+  const SLEEP_MS = 1000;
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const auth = { Authorization: `Bearer ${T}` };
+
+  const jsonHeaders = { ...auth, Accept: "application/json" };
+  const aqlHeaders = {
+    ...auth,
+    "Content-Type": "text/plain",
+    Accept: "application/json"
+  };
+
+  async function getJson(url, headers = jsonHeaders) {
+    const res = await fetch(url, { credentials: "omit", headers });
+    const text = await res.text();
+    let body = null;
+    try { body = text ? JSON.parse(text) : null; } catch {}
+    return { res, body, text };
+  }
+
+  // 1. Docker repositories
+  const reposRes = await getJson(
+    BASE + "/artifactory/api/repositories?packageType=docker"
+  );
+
+  if (!reposRes.res.ok) {
+    console.warn("Repos HTTP", reposRes.res.status, reposRes.text.slice(0, 300));
+    return;
+  }
+
+  let repos = (reposRes.body || []).map(r => r.key);
+  if (REPO_FILTER) repos = repos.filter(r => r === REPO_FILTER);
+
+  console.log("Docker repos:", repos);
+
+  // 2. Discover image/tag pairs from manifest.json paths
+  const targets = [];
+  const seen = new Set();
+
+  for (const repo of repos) {
+    const query =
+      `items.find({"repo":${JSON.stringify(repo)},"name":"manifest.json"})` +
+      `.include("repo","path","name","modified")` +
+      `.sort({"$desc":["modified"]}).limit(500)`;
+
+    const res = await fetch(BASE + "/artifactory/api/search/aql", {
+      method: "POST",
+      credentials: "omit",
+      headers: aqlHeaders,
+      body: query
+    });
+
+    const text = await res.text();
+    let body = null;
+    try { body = text ? JSON.parse(text) : null; } catch {}
+
+    if (!res.ok) {
+      console.warn("AQL HTTP", repo, res.status, text.slice(0, 300));
+      continue;
+    }
+
+    for (const hit of (body?.results || [])) {
+      const p = String(hit.path || "");
+      if (!p || p.includes("_uploads") || p.includes("sha256__")) continue;
+
+      const parts = p.split("/").filter(Boolean);
+      if (parts.length < 2) continue;
+
+      const tag = parts.pop();
+      const image = parts.join("/");
+
+      if (!image || !tag || tag.startsWith("sha256:")) continue;
+
+      const key = `${repo}|${image}|${tag}`;
+      if (seen.has(key)) continue;
+
+      seen.add(key);
+      targets.push({ repo, image, tag, modified: hit.modified });
+    }
+  }
+
+  const targetsToProcess = targets.slice(0, MAX_IMAGES);
+
+  console.log(
+    `Discovered ${targets.length} image tags; processing ${targetsToProcess.length}`
+  );
+  console.table(targetsToProcess);
+
+  // 3. Fetch config per image, 1 second apart
+  const results = [];
+
+  for (let i = 0; i < targetsToProcess.length; i++) {
+    if (i > 0) await sleep(SLEEP_MS);
+
+    const t = targetsToProcess[i];
+    const imagePath = t.image.split("/").map(encodeURIComponent).join("/");
+    const tag = encodeURIComponent(t.tag);
+
+    const manifestUrl =
+      `${BASE}/artifactory/api/docker/${encodeURIComponent(t.repo)}` +
+      `/v2/${imagePath}/manifests/${tag}`;
+
+    try {
+      const manifestRes = await fetch(manifestUrl, {
+        credentials: "omit",
+        headers: {
+          ...auth,
+          Accept: [
+            "application/vnd.docker.distribution.manifest.v2+json",
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.docker.distribution.manifest.list.v2+json",
+            "application/vnd.oci.image.index.v1+json"
+          ].join(", ")
+        }
+      });
+
+      if (!manifestRes.ok) {
+        console.warn(
+          `[${i + 1}] manifest ${t.repo}/${t.image}:${t.tag} HTTP ${manifestRes.status}`
+        );
+        continue;
+      }
+
+      let manifest = await manifestRes.json();
+      let digest = manifestRes.headers.get("docker-content-digest") || "";
+
+      // Multi-arch manifest list / OCI index
+      if (manifest.manifests && !manifest.config) {
+        const entry =
+          manifest.manifests.find(
+            m => m.platform?.os === "linux" && m.platform?.architecture === "amd64"
+          ) || manifest.manifests[0];
+
+        if (!entry) {
+          console.warn("No platform manifest");
+          continue;
+        }
+
+        const platformRes = await fetch(
+          `${BASE}/artifactory/api/docker/${encodeURIComponent(t.repo)}` +
+          `/v2/${imagePath}/manifests/${entry.digest}`,
+          {
+            credentials: "omit",
+            headers: {
+              ...auth,
+              Accept: [
+                "application/vnd.docker.distribution.manifest.v2+json",
+                "application/vnd.oci.image.manifest.v1+json"
+              ].join(", ")
+            }
+          }
+        );
+
+        if (!platformRes.ok) {
+          console.warn("Platform manifest HTTP", platformRes.status);
+          continue;
+        }
+
+        manifest = await platformRes.json();
+        digest = entry.digest;
+      }
+
+      const configDigest = manifest.config?.digest;
+      if (!configDigest) {
+        console.warn("No config digest");
+        continue;
+      }
+
+      const configRes = await fetch(
+        `${BASE}/artifactory/api/docker/${encodeURIComponent(t.repo)}` +
+        `/v2/${imagePath}/blobs/${configDigest}`,
+        {
+          credentials: "omit",
+          headers: { ...auth, Accept: "*/*" }
+        }
+      );
+
+      if (!configRes.ok) {
+        console.warn("Config blob HTTP", configRes.status);
+        continue;
+      }
+
+      const cfg = await configRes.json();
+
+      const env = cfg.config?.Env || [];
+      const labels = cfg.config?.Labels || {};
+      const history = (cfg.history || [])
+        .map(h => h.created_by || "")
+        .filter(Boolean);
+
+      const envHits = env.filter(v =>
+
+/(TOKEN|PASSWORD|PASSWD|SECRET|API_KEY|ACCESS_KEY|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY|BEARER|AUTHORIZATION|AWS_|AZURE_|GCP_|GOOGLE_|GITHUB_|GITLAB_|CI_JOB_|NPM_|PYPI_|DOCKER_|VAULT_|SSH_|KUBE)/i.test(v)
+      );
+
+      const historyHits = history.filter(v =>
+        /(curl|wget|git clone|npm config|pip config|aws |docker login|vault |ssh-add|Bearer|token|password|--build-arg|ARG )/i.test(v)
+      );
+
+      const labelHits = Object.entries(labels).filter(([k, v]) =>
+        /(token|password|secret|key|credential|ci|build|git)/i.test(k) ||
+        /(token|password|secret|Bearer|AKCp|cmV|eyJ)/i.test(String(v))
+      );
+
+      const record = {
+        repo: t.repo,
+        image: t.image,
+        tag: t.tag,
+        digest,
+        envHits,
+        historyHits,
+        labelHits
+      };
+
+      results.push(record);
+
+      console.log(
+        `[${i + 1}/${targetsToProcess.length}] ${t.repo}/${t.image}:${t.tag}`,
+        { envHits, historyHits, labelHits }
+      );
+    } catch (e) {
+      console.warn(`[${i + 1}] error`, t, e.message);
+    }
+  }
+
+  window.__dockerConfigResults = results;
+
+  console.table(
+    results.map(r => ({
+      repo: r.repo,
+      image: r.image,
+      tag: r.tag,
+      env: r.envHits.length,
+      history: r.historyHits.length,
+      labels: r.labelHits.length
+    }))
+  );
+
+  console.log("Saved in window.__dockerConfigResults");
+  return results;
+})();

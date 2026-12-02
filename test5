@@ -1,0 +1,126 @@
+Use the artifact’s repository path, not an API metadata endpoint:
+
+```text
+GET /artifactory/{repo}/{path}/{name}
+```
+
+ With an AQL hit:
+
+```javascript
+function artifactUrl(hit, base = location.origin) {
+  const parts = [
+    hit.repo,
+    ...String(hit.path || "").split("/").filter(Boolean),
+    hit.name
+  ];
+
+  // Encode each path segment, not the slashes between them.
+  return base + "/artifactory/" + parts.map(encodeURIComponent).join("/");
+}
+```
+
+ Read a text file
+
+ Useful for .env, .npmrc, settings.xml, *.tfstate, logs.
+
+```javascript
+async function readArtifact(hit, token) {
+  const url = artifactUrl(hit);
+
+  const res = await fetch(url, {
+    credentials: "omit",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "*/*"
+    }
+  });
+
+  if (!res.ok) {
+    console.error(url, res.status, await res.text().catch(() => ""));
+    return null;
+  }
+
+  return await res.text();
+}
+```
+
+```javascript
+const hit = window.__artifactHits[0];
+const text = await readArtifact(hit, T);
+console.log(text);
+```
+
+ Download a binary or save the file
+
+```javascript
+async function downloadArtifact(hit, token) {
+  const url = artifactUrl(hit);
+
+  const res = await fetch(url, {
+    credentials: "omit",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "*/*"
+    }
+  });
+
+  if (!res.ok) {
+    console.error(url, res.status, await res.text().catch(() => ""));
+    return;
+  }
+
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+
+  const a = document.createElement("a");
+  a.href = objectUrl;
+  a.download = hit.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+  console.log(`Downloaded ${hit.name}, ${blob.size} bytes`);
+}
+```
+
+```javascript
+const hit = window.__artifactHits[0];
+await downloadArtifact(hit, T);
+```
+
+ Large file: stream to disk
+
+ blob() holds the entire file in memory. For large logs or archives, use Edge’s File System Access API. It needs a user gesture, so use a button.
+
+```javascript
+async function streamArtifact(hit, token) {
+  const handle = await window.showSaveFilePicker({
+    suggestedName: hit.name,
+    startIn: "downloads"
+  });
+
+  const writable = await handle.createWritable();
+
+  try {
+    const res = await fetch(artifactUrl(hit), {
+      credentials: "omit",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "*/*"
+      }
+    });
+
+    if (!res.ok) {
+      await writable.abort();
+      console.error(url, res.status);
+      return;
+    }
+
+    await res.body.pipeTo(writable);
+  } catch (e) {
+    await writable.abort().catch(() => {});
+    throw e;
+  }
+}
+```

@@ -1,63 +1,95 @@
 (() => {
+  const token = prompt("Admin bearer token:");
+  const id = prompt("Bundle ID:");
+  if (!token || !id) return;
+
+  const url =
+    `/artifactory/api/system/support/bundle/${encodeURIComponent(id)}/archive`;
+
+  const headers = {
+    "Authorization": `Bearer ${token}`,
+    "Accept": "application/zip, application/octet-stream, */*"
+  };
+
   const btn = document.createElement("button");
   btn.textContent = "Download support bundle";
-  btn.style.cssText = "position:fixed;top:10px;right:10px;z-index:99999;padding:10px";
+  btn.style.cssText =
+    "position:fixed;top:12px;right:12px;z-index:99999;padding:10px";
 
   btn.onclick = async () => {
-    const token = prompt("Admin bearer token:");
-    const id = prompt("Support bundle ID:");
-    if (!token || !id) return;
+    let writable = null;
 
-    let handle;
     try {
-      handle = await window.showSaveFilePicker({
+      if (!window.showSaveFilePicker) {
+        throw new Error("File System Access API unavailable");
+      }
+
+      const handle = await window.showSaveFilePicker({
         suggestedName: `support-bundle-${id}.zip`,
+        startIn: "downloads",
         types: [{
           description: "ZIP archive",
           accept: { "application/zip": [".zip"] }
         }]
       });
-    } catch {
-      return; // user cancelled
-    }
 
-    const writable = await handle.createWritable();
+      writable = await handle.createWritable();
 
-    try {
-      const res = await fetch(
-        `/artifactory/api/system/support/bundle/${encodeURIComponent(id)}/archive`,
-        {
-          credentials: "omit",
-          headers: {
-            "Authorization": `Bearer ${token}`,
-            "Accept": "application/zip, application/octet-stream, */*"
-          }
-        }
-      );
+      const res = await fetch(url, {
+        credentials: "omit",
+        headers
+      });
 
       if (!res.ok) {
         await writable.abort();
-        console.error("HTTP", res.status, await res.text().catch(() => ""));
-        return;
+        writable = null;
+        throw new Error(
+          `HTTP ${res.status}: ${await res.text().catch(() => "")}`
+        );
       }
 
-      const reader = res.body.getReader();
-      let total = 0;
-
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        await writable.write(value);
-        total += value.byteLength;
-      }
-
-      await writable.close();
-      console.log(`Saved ${total} bytes`);
+      await res.body.pipeTo(writable);
+      writable = null;
+      console.log("Saved support bundle");
     } catch (e) {
-      await writable.abort().catch(() => {});
-      console.error(e);
+      if (writable) {
+        await writable.abort().catch(() => {});
+      }
+
+      if (e.name === "AbortError") {
+        console.warn("Picker cancelled; using normal download");
+      } else {
+        console.error(e);
+      }
+
+      await fallbackDownload();
     }
   };
+
+  async function fallbackDownload() {
+    const res = await fetch(url, {
+      credentials: "omit",
+      headers
+    });
+
+    if (!res.ok) {
+      console.error("HTTP", res.status, await res.text().catch(() => ""));
+      return;
+    }
+
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = `support-bundle-${id}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+    console.log(`Downloaded ${blob.size} bytes`);
+  }
 
   document.body.appendChild(btn);
 })();

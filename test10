@@ -1,0 +1,154 @@
+ A — current browser cookies
+
+```js
+(async () => {
+  const BASE = location.origin;        // set to e.g. origin + "/gitlab" if served under a subpath
+  const SHOW_VALUES = false;           // true => print secret values (avoid)
+  const EXACT_MAINTAINER = false;      // true => only access_level 40, exclude Owners (50)
+
+  const api = async (path) => {
+    const res = await fetch(`${BASE}${path}`, {
+      credentials: "include",
+      headers: { Accept: "application/json" }
+    });
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText} ${path}`);
+    return res;
+  };
+
+  const getAll = async (path) => {
+    const out = [];
+    let page = 1;
+    while (true) {
+      const sep = path.includes("?") ? "&" : "?";
+      const res = await api(`${path}${sep}per_page=100&page=${page}`);
+      out.push(...(await res.json()));
+      const next = res.headers.get("x-next-page");
+      if (!next) break;
+      page = Number(next);
+    }
+    return out;
+  };
+
+  const level = (p) =>
+    p.permissions?.project_access?.access_level ??
+    p.permissions?.group_access?.access_level ??
+    0;
+
+  const projects = (await getAll("/api/v4/projects?membership=true&min_access_level=40"))
+    .filter(p => EXACT_MAINTAINER ? level(p) === 40 : level(p) >= 40);
+
+  const rows = [];
+  for (const p of projects) {
+    let vars = [];
+    try {
+      vars = await getAll(`/api/v4/projects/${p.id}/variables`);
+    } catch (e) {
+      rows.push({ project: p.path_with_namespace, key: "(error)", detail: String(e.message || e) });
+      continue;
+    }
+    if (!vars.length) {
+      rows.push({ project: p.path_with_namespace, key: "(no project variables)" });
+      continue;
+    }
+    for (const v of vars) {
+      rows.push({
+        project: p.path_with_namespace,
+        role: level(p),
+        key: v.key,
+        type: v.variable_type,
+        scope: v.environment_scope,
+        protected: !!v.protected,
+        masked: !!v.masked,
+        raw: !!v.raw,
+        hidden: !!v.hidden,
+        value: SHOW_VALUES ? v.value : "***"
+      });
+    }
+    await new Promise(r => setTimeout(r, 100)); // be gentle with the API
+  }
+
+  console.table(rows);
+  console.log(`projects=${projects.length} variables=${rows.length}`);
+  return rows;
+})();
+```
+
+ B — glpat instead of cookies
+
+```js
+(async () => {
+  const BASE = location.origin;        // set to e.g. origin + "/gitlab" if served under a subpath
+  const GLPat = prompt("glpat (read_api):");
+  if (!GLPat) return;
+
+  const SHOW_VALUES = false;
+  const EXACT_MAINTAINER = false;
+
+  const api = async (path) => {
+    const res = await fetch(`${BASE}${path}`, {
+      credentials: "omit",             // do not mix in the browser session
+      headers: {
+        Accept: "application/json",
+        "PRIVATE-TOKEN": GLPat
+      }
+    });
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText} ${path}`);
+    return res;
+  };
+
+  const getAll = async (path) => {
+    const out = [];
+    let page = 1;
+    while (true) {
+      const sep = path.includes("?") ? "&" : "?";
+      const res = await api(`${path}${sep}per_page=100&page=${page}`);
+      out.push(...(await res.json()));
+      const next = res.headers.get("x-next-page");
+      if (!next) break;
+      page = Number(next);
+    }
+    return out;
+  };
+
+  const level = (p) =>
+    p.permissions?.project_access?.access_level ??
+    p.permissions?.group_access?.access_level ??
+    0;
+
+  const projects = (await getAll("/api/v4/projects?membership=true&min_access_level=40"))
+    .filter(p => EXACT_MAINTAINER ? level(p) === 40 : level(p) >= 40);
+
+  const rows = [];
+  for (const p of projects) {
+    let vars = [];
+    try {
+      vars = await getAll(`/api/v4/projects/${p.id}/variables`);
+    } catch (e) {
+      rows.push({ project: p.path_with_namespace, key: "(error)", detail: String(e.message || e) });
+      continue;
+    }
+    if (!vars.length) {
+      rows.push({ project: p.path_with_namespace, key: "(no project variables)" });
+      continue;
+    }
+    for (const v of vars) {
+      rows.push({
+        project: p.path_with_namespace,
+        role: level(p),
+        key: v.key,
+        type: v.variable_type,
+        scope: v.environment_scope,
+        protected: !!v.protected,
+        masked: !!v.masked,
+        raw: !!v.raw,
+        hidden: !!v.hidden,
+        value: SHOW_VALUES ? v.value : "***"
+      });
+    }
+    await new Promise(r => setTimeout(r, 100));
+  }
+
+  console.table(rows);
+  console.log(`projects=${projects.length} variables=${rows.length}`);
+  return rows;
+})();

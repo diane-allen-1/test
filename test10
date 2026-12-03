@@ -152,3 +152,30 @@
   console.log(`projects=${projects.length} variables=${rows.length}`);
   return rows;
 })();
+
+
+function toCSV(rows) {
+  const headers = [...new Set(rows.flatMap(r => Object.keys(r)))];
+  const esc = v => {
+    if (v == null) return '';
+    const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    return /[",\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  return [
+    headers.join(','),
+    ...rows.map(r => headers.map(h => esc(r[h])).join(','))
+  ].join('\n');
+}
+
+function download(content, filename, type) {
+  const blob = new Blob(['\uFEFF' + content], { type }); // the BOM keeps accents correct in Excel
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+download(toCSV(rows), 'table.csv', 'text/csv;charset=utf-8');
+// or as JSON:
+// download(JSON.stringify(rows, null, 2), 'table.json', 'application/json');

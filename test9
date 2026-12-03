@@ -1,0 +1,158 @@
+
+ 1. Load the JSON
+
+```javascript
+async function loadJsonFile() {
+  return new Promise(resolve => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json";
+
+    input.onchange = async () => {
+      const text = await input.files[0].text();
+      resolve(JSON.parse(text));
+    };
+
+    input.click();
+  });
+}
+
+const data = await loadJsonFile();
+console.log(data);
+```
+
+ The file may be either:
+
+ - an array of results, or
+ - an object like { index, results, targetsToProcess }.
+
+ 2. Normalize the shape
+
+```javascript
+const isArray = Array.isArray(data);
+
+const savedResults = isArray
+  ? data
+  : (data.results || []);
+
+const savedTargets = isArray
+  ? []
+  : (data.targetsToProcess || data.targets || []);
+
+const savedIndex = !isArray && Number.isInteger(data.index)
+  ? data.index
+  : 0;
+
+const key = t => `${t.repo}|${t.image}|${t.tag}`;
+
+// Deduplicate results by repo/image/tag.
+const seen = new Set();
+const uniqueResults = [];
+
+for (const r of savedResults) {
+  const k = key(r);
+  if (seen.has(k)) continue;
+  seen.add(k);
+  uniqueResults.push(r);
+}
+
+const done = new Set(uniqueResults.map(key));
+
+console.log({
+  savedResults: savedResults.length,
+  uniqueResults: uniqueResults.length,
+  savedTargets: savedTargets.length,
+  savedIndex
+});
+```
+
+ 3. If you have targetsToProcess: skip by index
+
+```javascript
+const targets = savedTargets;
+
+const remaining = targets
+  .slice(savedIndex)
+  .filter(t => !done.has(key(t)));
+
+console.log({
+  targets: targets.length,
+  startIndex: savedIndex,
+  alreadyDone: done.size,
+  remaining: remaining.length
+});
+```
+
+ Use this only if savedTargets is the original ordered list from the first scan.
+
+ 4. If you lost targetsToProcess: re-discover and skip by key
+
+ This is the reliable fallback. Re-run the Docker target discovery AQL query, then filter:
+
+```javascript
+const targets = await discoverDockerTargets(); // your existing AQL discovery code
+
+const remaining = targets.filter(t => !done.has(key(t)));
+
+console.log({
+  targets: targets.length,
+  alreadyDone: done.size,
+  remaining: remaining.length
+});
+```
+
+ done contains every repo/image/tag already parsed, so those are skipped. Targets that previously failed are retried, because failures are not in results.
+
+ You cannot use savedIndex here: it refers to the order of the lost targetsToProcess array. Filtering by key is the correct skip mechanism.
+
+ 5. Resume
+
+```javascript
+const results = uniqueResults.slice();
+window.__dockerConfigResults = results;
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+for (let i = 0; i < remaining.length; i++) {
+  if (i > 0) await sleep(1000);
+
+  const t = remaining[i];
+
+  try {
+    const record = await processTarget(t); // your existing manifest/config function
+
+    if (!record) continue;
+
+    const k = key(record);
+    if (done.has(k)) continue;
+
+    done.add(k);
+    results.push(record);
+  } catch (e) {
+    console.warn("failed", t, e.message);
+  }
+
+  window.__dockerConfigResults = results;
+  console.log(`remaining ${i + 1}/${remaining.length}, results ${results.length}`);
+}
+```
+
+ 6. If you lost both the results and the targets
+
+ There is nothing to skip. Re-run discovery and the scan from zero.
+
+ Quick decision table
+
+ ┌────────────────────────────────────┬────────────────────────────────────────────────────────────┐
+ │ What you have                      │ How to skip                                                │
+ ├────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+ │ results + targetsToProcess + index │ targetsToProcess.slice(index) + done filter                │
+ ├────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+ │ results only, no targets/index     │ Re-discover targets, filter with done key set              │
+ ├────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+ │ targets only, no results           │ No reliable skip; rescan, or use index if you also have it │
+ ├────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+ │ Nothing                            │ Full rescan                                                │
+ └────────────────────────────────────┴────────────────────────────────────────────────────────────┘
+
+ Do not use slice(index) after re-discovering targets. The order will not match. Use the done set.

@@ -156,3 +156,184 @@ for (let i = 0; i < remaining.length; i++) {
  └────────────────────────────────────┴────────────────────────────────────────────────────────────┘
 
  Do not use slice(index) after re-discovering targets. The order will not match. Use the done set.
+
+
+ Keep your existing discoverDockerTargets, processTarget, repo filter, and MAX_IMAGES. Replace only the state initialization and target selection.
+
+ 1. Add the JSON loader
+
+```javascript
+async function loadJsonFile() {
+  return new Promise(resolve => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json";
+
+    input.onchange = async () => {
+      try {
+        resolve(JSON.parse(await input.files[0].text()));
+      } catch (e) {
+        console.warn("JSON parse failed", e.message);
+        resolve(null);
+      }
+    };
+
+    input.click();
+  });
+}
+```
+
+ 2. Load and normalize the previous state
+
+ Put this before target discovery:
+
+```javascript
+const saved = window.__resumeState ||
+  (confirm("Load previous JSON state?") ? await loadJsonFile() : null);
+
+const isArray = Array.isArray(saved);
+
+const savedResults = isArray
+  ? saved
+  : (saved?.results || []);
+
+const savedTargets = isArray
+  ? []
+  : (saved?.targetsToProcess || saved?.targets || []);
+
+const savedIndex = !isArray && Number.isInteger(saved?.index)
+  ? saved.index
+  : 0;
+
+const key = t => `${t.repo}|${t.image}|${t.tag}`;
+
+// Deduplicate the saved results.
+const seen = new Set();
+const results = [];
+
+for (const r of savedResults) {
+  const k = key(r);
+  if (seen.has(k)) continue;
+  seen.add(k);
+  results.push(r);
+}
+
+const done = new Set(results.map(key));
+
+console.log({
+  savedResults: savedResults.length,
+  uniqueResults: results.length,
+  savedTargets: savedTargets.length,
+  savedIndex
+});
+```
+
+ 3. Replace the target selection
+
+ Your existing script probably has something like:
+
+```javascript
+const targetsToProcess = targets.slice(0, MAX_IMAGES);
+```
+
+ Replace it with:
+
+```javascript
+const discoveredTargets = await discoverDockerTargets();
+
+let targets = discoveredTargets.length
+  ? discoveredTargets
+  : savedTargets;
+
+if (REPO_FILTER) {
+  targets = targets.filter(t => t.repo === REPO_FILTER);
+}
+
+targets = targets.filter(t => !EXCLUDE_REPOS.has(t.repo));
+
+// If targets were re-discovered, skip by repo/image/tag.
+// If using the saved ordered list, also skip the saved index.
+const remaining = discoveredTargets.length
+  ? targets.filter(t => !done.has(key(t)))
+  : targets
+      .slice(savedIndex)
+      .filter(t => !done.has(key(t)));
+
+const targetsToProcess = remaining.slice(0, MAX_IMAGES);
+
+console.log({
+  discovered: discoveredTargets.length,
+  targets: targets.length,
+  alreadyDone: done.size,
+  remaining: remaining.length,
+  thisRun: targetsToProcess.length
+});
+```
+
+ 4. Resume the existing loop
+
+ Make sure the loop uses results from the saved state:
+
+```javascript
+window.__dockerConfigResults = results;
+
+for (let i = 0; i < targetsToProcess.length; i++) {
+  if (i > 0) await sleep(SLEEP_MS);
+
+  const t = targetsToProcess[i];
+
+  try {
+    const record = await processTarget(t);
+
+    if (record) {
+      const k = key(record);
+      if (!done.has(k)) {
+        done.add(k);
+        results.push(record);
+      }
+    }
+  } catch (e) {
+    console.warn("target failed", t, e.message);
+  }
+
+  window.__dockerConfigResults = results;
+
+  console.log(
+    `this run ${i + 1}/${targetsToProcess.length}, ` +
+    `total results ${results.length}`
+  );
+}
+```
+
+ At the end, download window.__dockerConfigResults as before.
+
+ 5. Index behavior
+
+ - If discoveredTargets is used, savedIndex is ignored. The done set is the reliable skip mechanism because a fresh discovery can return a different order.
+ - If discovery returns nothing and savedTargets is used, savedIndex skips the first processed indices, and done filters duplicates.
+ - If you want to skip failures as well, use the saved targetsToProcess + savedIndex path.
+ - If you only have a results array and no targets, re-discovery + done is the correct path.
+
+ 6. If the JSON is the old state object
+
+ It can be either:
+
+```json
+[
+  { "repo": "...", "image": "...", "tag": "..." }
+]
+```
+
+ or:
+
+```json
+{
+  "index": 123,
+  "results": [ ... ],
+  "targetsToProcess": [ ... ]
+}
+```
+
+ Both are handled.
+
+ If window.__resumeState is already set, the script uses it and does not open the file picker.

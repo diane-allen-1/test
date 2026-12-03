@@ -1,0 +1,150 @@
+
+ Assuming the target is the AWX/AAP API (the same instance as the 4.5.35 controller). These are read-only and redact values.
+
+ 1. Job templates: secrets in extra_vars and survey defaults
+
+```js
+(async () => {
+  const BASE = location.origin;
+  const SECRET = /(pass(word|wd)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|vault[_-]?(pass|password)|aws_secret|client_secret|ssh_key|authorize_password|become_password)/i;
+  const PAIR = /^\s*["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*["']?([^"'\n#]+)/gm;
+
+  const getAll = async (path) => {
+    const out = [];
+    let next = path;
+    while (next) {
+      const r = await fetch(BASE + next, { credentials: "include", headers: { Accept: "application/json" } });
+      if (!r.ok) throw new Error(`${r.status} ${r.statusText} ${next}`);
+      const p = await r.json();
+      out.push(...p.results);
+      next = p.next ? new URL(p.next).pathname + new URL(p.next).search : null;
+    }
+    return out;
+  };
+
+  const rows = [];
+  const scan = (text, where, name) => {
+    if (!text) return;
+    for (const m of text.matchAll(PAIR)) {
+      const [, key, raw] = m;
+      if (!SECRET.test(key)) continue;
+      const v = (raw || "").trim();
+      if (!v || v === "!vault" || v.startsWith("$encrypted$") || v.includes("{{")) continue;
+      rows.push({ template: name, where, key, value: "***", len: v.length });
+    }
+  };
+
+  for (const jt of await getAll("/api/v2/job_templates/?page_size=200")) {
+    scan(jt.extra_vars, "extra_vars", jt.name);
+    if (!jt.survey_enabled) continue;
+    const spec = await fetch(`${BASE}/api/v2/job_templates/${jt.id}/survey_spec/`, {
+      credentials: "include", headers: { Accept: "application/json" }
+    }).then(r => r.ok ? r.json() : null).catch(() => null);
+    for (const q of (spec?.spec || [])) {
+      const d = (q.default ?? "").toString().trim();
+      if (!d) continue;
+      if (q.type !== "password" && !SECRET.test(q.variable || "")) continue;
+      rows.push({ template: jt.name, where: "survey", key: q.variable, value: "***", len: d.length });
+    }
+  }
+
+  console.table(rows);
+  return rows;
+})();
+```
+
+ 2. Inventory sources, inventories, projects: plaintext vars and embedded URL credentials
+
+```js
+(async () => {
+  const BASE = location.origin;
+  const SECRET = /(pass(word|wd)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|vault[_-]?(pass|password)|aws_secret|client_secret|ssh_key)/i;
+  const PAIR = /^\s*["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*["']?([^"'\n#]+)/gm;
+  const EMBEDDED = /\/\/[^/@\s]+:[^/@\s]+@/;
+
+  const getAll = async (path) => {
+    const out = [];
+    let next = path;
+    while (next) {
+      const r = await fetch(BASE + next, { credentials: "include", headers: { Accept: "application/json" } });
+      if (!r.ok) throw new Error(`${r.status} ${r.statusText} ${next}`);
+      const p = await r.json();
+      out.push(...p.results);
+      next = p.next ? new URL(p.next).pathname + new URL(p.next).search : null;
+    }
+    return out;
+  };
+
+  const rows = [];
+  const scan = (text, where, name) => {
+    if (!text) return;
+    for (const m of text.matchAll(PAIR)) {
+      const [, key, raw] = m;
+      if (!SECRET.test(key)) continue;
+      const v = (raw || "").trim();
+      if (!v || v === "!vault" || v.startsWith("$encrypted$")) continue;
+      rows.push({ item: name, where, key, value: "***", len: v.length });
+    }
+  };
+
+  for (const s of await getAll("/api/v2/inventory_sources/?page_size=200")) {
+    scan(s.source_vars, "inventory_source.source_vars", s.name);
+    if (EMBEDDED.test(s.source || "")) rows.push({ item: s.name, where: "inventory_source.source", key: "embedded_credentials", value: "***" });
+  }
+  for (const i of await getAll("/api/v2/inventories/?page_size=200")) {
+    scan(i.variables, "inventory.variables", i.name);
+  }
+  for (const p of await getAll("/api/v2/projects/?page_size=200")) {
+    if (EMBEDDED.test(p.scm_url || "")) rows.push({ item: p.name, where: "project.scm_url", key: "embedded_credentials", value: "***" });
+  }
+
+  console.table(rows);
+  return rows;
+})();
+```
+
+ 3. Custom credential types with sensitive fields not marked secret
+
+ This is the subtle one: a custom credential type can declare a password field with secret: false, so the API returns it in plaintext to anyone with read.
+
+```js
+(async () => {
+  const BASE = location.origin;
+  const SECRET = /(pass|secret|token|key|vault|private|client_secret|ssh_key_data|authorize|become)/i;
+
+  const getAll = async (path) => {
+    const out = [];
+    let next = path;
+    while (next) {
+      const r = await fetch(BASE + next, { credentials: "include", headers: { Accept: "application/json" } });
+      if (!r.ok) throw new Error(`${r.status} ${r.statusText} ${next}`);
+      const p = await r.json();
+      out.push(...p.results);
+      next = p.next ? new URL(p.next).pathname + new URL(p.next).search : null;
+    }
+    return out;
+  };
+
+  const [types, creds] = await Promise.all([
+    getAll("/api/v2/credential_types/?page_size=200"),
+    getAll("/api/v2/credentials/?page_size=200")
+  ]);
+  const byId = Object.fromEntries(types.map(t => [t.id, t]));
+
+  const rows = [];
+  for (const c of creds) {
+    const t = byId[c.credential_type] || {};
+    const fields = t.inputs?.fields || {};
+    for (const [k, v] of Object.entries(c.inputs || {})) {
+      const def = fields[k] || {};
+      if (!SECRET.test(k) || def.secret === true) continue;
+      const val = (v ?? "").toString();
+      if (!val || val.startsWith("$encrypted$")) continue;
+      rows.push({ credential: c.name, type: t.name, field: k, secret_flag: false, value: "***", len: val.length });
+    }
+  }
+
+  console.table(rows);
+  return rows;
+})();
+```

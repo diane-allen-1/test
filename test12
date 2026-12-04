@@ -1,0 +1,175 @@
+
+ Assume the glpat has read_api (search) and, for the fallback, read_repository (clone). Global code search
+ (scope=blobs) requires Advanced Search or exact code search (Zoekt) — Premium/Ultimate, Elasticsearch/OpenSearch or
+ Zoekt enabled. Without it, use the clone fallback at the end.
+
+ Simple search script (bash)
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+GL="${GL:-https://gitlab.example.com}"
+TOKEN="${GITLAB_TOKEN:?export GITLAB_TOKEN=glpat-...}"
+Q="${1:?usage: $0 'search string'}"
+TYPE="${SEARCH_TYPE:-advanced}"   # advanced | zoekt | basic
+SHOW_DATA="${SHOW_DATA:-0}"       # 1 => print matching line context (may contain the secret)
+
+page=1
+while :; do
+  resp=$(curl -sS --get "$GL/api/v4/search" \
+    --header "PRIVATE-TOKEN: $TOKEN" \
+    --data-urlencode "scope=blobs" \
+    --data-urlencode "search=$Q" \
+    --data-urlencode "search_type=$TYPE" \
+    --data-urlencode "per_page=100" \
+    --data-urlencode "page=$page")
+
+  if jq -e 'type=="object" and has("message")' >/dev/null 2>&1 <<<"$resp"; then
+    jq -r '.message' <<<"$resp" >&2
+    exit 1
+  fi
+
+  n=$(jq 'length' <<<"$resp")
+  if [ "$SHOW_DATA" = "1" ]; then
+    jq -r '.[] | [.project_id, .path, (.startline // 0),
+      ((.data // "") | gsub("\n"; " ") | .[0:240])] | @tsv' <<<"$resp"
+  else
+    jq -r '.[] | [.project_id, .path, (.startline // 0)] | @tsv' <<<"$resp"
+  fi
+
+  [ "$n" -lt 100 ] && break
+  page=$((page+1))
+done
+```
+
+ Usage:
+
+```bash
+export GITLAB_TOKEN='glpat-...'
+./glsearch.sh 'glpat-'
+./glsearch.sh 'filename:.env password'
+./glsearch.sh 'filename:id_rsa'
+SHOW_DATA=1 ./glsearch.sh 'AKIA'
+```
+
+ Batch a term list:
+
+```bash
+while IFS= read -r q; do
+  echo "=== $q ==="
+  ./glsearch.sh "$q"
+done < terms.txt
+```
+
+ Same thing in the browser console
+
+```js
+(async () => {
+  const GL = location.origin;
+  const TOKEN = prompt("glpat:");
+  const Q = prompt("search:");
+  if (!TOKEN || !Q) return;
+
+  const out = [];
+  let page = 1;
+  while (page) {
+    const u = new URL("/api/v4/search", GL);
+    u.searchParams.set("scope", "blobs");
+    u.searchParams.set("search", Q);
+    u.searchParams.set("search_type", "advanced");
+    u.searchParams.set("per_page", "100");
+    u.searchParams.set("page", String(page));
+
+    const r = await fetch(u, {
+      credentials: "omit",
+      headers: { Accept: "application/json", "PRIVATE-TOKEN": TOKEN }
+    });
+    if (!r.ok) { console.error(await r.json().catch(() => ({}))); break; }
+    out.push(...await r.json());
+
+    const next = r.headers.get("x-next-page");
+    page = next ? Number(next) : 0;
+  }
+
+  console.table(out.map(x => ({
+    project_id: x.project_id,
+    path: x.path,
+    line: x.startline,
+    data: (x.data || "").slice(0, 120)
+  })));
+  return out;
+})();
+```
+
+ Key strings to search
+
+ Write these as one query per line in terms.txt. They are chosen because they are high-signal, low-false-positive, and
+ map to credentials that are immediately usable.
+
+ ┌─────────────────┬──────────────────────────────────────────────────────────────────────────────────────────────────┐
+ │ Category        │ Queries                                                                                          │
+ ├─────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ GitLab tokens   │ glpat-, glrt-, glcbt-, glptt-, glsoat-, glagent-, glft-, glimt-, glffct-                         │
+ ├─────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ Other SCM/CI    │ ghp_, gho_, ghu_, ghs_, github_pat_, ATATT, ATCT, ATBB, JENKINS_TOKEN, JENKINS_API_TOKEN,        │
+ │                 │ JENKINS_PASSWORD, host_config_key, credentialsId, withCredentials                                │
+ ├─────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ Cloud           │ AKIA, ASIA, aws_secret_access_key, aws_access_key_id, AIza, ya29., "type": "service_account",    │
+ │                 │ AccountKey=, client_secret, AZURE_CLIENT_SECRET, dop_v1_                                         │
+ ├─────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ Private keys    │ -----BEGIN RSA PRIVATE KEY-----, -----BEGIN OPENSSH PRIVATE KEY-----, -----BEGIN EC PRIVATE      │
+ │                 │ KEY-----, ssh-rsa, ssh-ed25519, id_rsa, id_ed25519                                               │
+ ├─────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ Generic         │ password=, password:, passwd, secret=, client_secret, api_key, apikey, api-key, access_key,      │
+ │ assignments     │ auth_token, bearer , private_key, vault_password, ansible_password, ansible_become_pass,         │
+ │                 │ become_password, authorize_password, ssh_key_data, VAULT_TOKEN, SECRET_KEY, JWT_SECRET,          │
+ │                 │ ENCRYPTION_KEY                                                                                   │
+ ├─────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ Connection      │ postgres://, postgresql://, mysql://, mongodb://, mongodb+srv://, redis://, amqp://, jdbc:,      │
+ │ strings         │ DATABASE_URL, REDIS_URL, MONGO_URI                                                               │
+ ├─────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ Webhooks/chat   │ hooks.slack.com/services/, xoxb-, xoxp-, xoxa-, xoxr-, discord.com/api/webhooks/,                │
+ │                 │ outlook.office.com/webhook/, hooks.zapier.com/                                                   │
+ ├─────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ Payment/SaaS    │ sk_live_, sk_test_, rk_live_, whsec_, SG., AC+SK (Twilio), shpat_, shpca_, key- (Mailgun)        │
+ ├─────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ AI/API keys     │ sk-proj-, sk-ant-, hf_, cohere                                                                   │
+ ├─────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ Package         │ npm_, pypi-AgEIcHlwaS5vcmc, dckr_pat_                                                            │
+ │ registries      │                                                                                                  │
+ ├─────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ JWTs            │ eyJ (JWT prefix; filter for long values)                                                         │
+ ├─────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ File names      │ filename:.env, filename:.env.*, filename:.npmrc, filename:.pypirc, filename:.netrc,              │
+ │                 │ filename:.git-credentials, filename:credentials, filename:secrets.yml, filename:vault.yml,       │
+ │                 │ filename:config.xml, filename:credentials.xml, filename:secret.key, filename:master.key,         │
+ │                 │ filename:kubeconfig, filename:terraform.tfstate, filename:*.tfvars, filename:*.pem,              │
+ │                 │ filename:*.key, filename:*.p12, filename:*.jks, filename:settings.xml, filename:Jenkinsfile      │
+ ├─────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┤
+ │ Path filters    │ path:group_vars, path:host_vars, path:.gitlab, path:ci, path:deploy                              │
+ └─────────────────┴──────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+ Recommended first pass: glpat-, AKIA, -----BEGIN, filename:.env, password, token, JENKINS_TOKEN, ATATT, ATCT. That
+ catches the fastest wins (live tokens, cloud keys, private keys, env files).
+
+ Reflect: what search can and cannot do
+
+ - Indexes the default branch only. Secrets in feature branches, tags, or commit history are missed. For history,
+   mirror-clone and scan:
+```bash
+git clone --mirror "https://oauth2:$GITLAB_TOKEN@$GL/group/project.git" repo.git
+gitleaks detect --source repo.git --report-format json --report-path out.json
+```
+ - 10k result cap with advanced search; page until empty, then stop.
+ - Token scope limits results — a project/group token sees only its scope; a personal token sees projects the user can
+   access.
+ - Tokenization — plain terms work best; regex requires exact code search (search_type=zoekt&regex=true, GitLab 18.9+).
+ - Not a secret scanner — it finds strings in the index, not validity. Validate hits (e.g., GitLab
+   /api/v4/personal_access_tokens/self, AWS sts get-caller-identity) only on authorized accounts, and never print
+   values in reports.
+ - Fallback without Advanced Search: enumerate projects (/api/v4/projects?membership=true&per_page=100), clone each
+   with the token, and run gitleaks/trufflehog locally; that also covers history and all branches.
+
+ Caveats: use only on an instance you are authorized to audit; redact findings; rotate any live credential at the
+ source (GitLab, cloud provider, Jenkins) rather than merely deleting the file.

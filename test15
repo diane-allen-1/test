@@ -1,0 +1,214 @@
+(async () => {
+  const SONAR = location.origin;
+  const TOKEN = prompt("SonarQube token (empty = session cookies):") || "";
+  const RULES = (prompt("Comma-separated secret rule keys (secrets:S6690,...):") || "").trim();
+  const TYPES = "VULNERABILITY,SECURITY_HOTSPOT";
+  const PS = 500;
+  if (!RULES) return;
+
+  const headers = { Accept: "application/json" };
+  if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`;
+  const credentials = TOKEN ? "omit" : "include";
+
+  const api = async (path, params = {}) => {
+    const u = new URL(path, SONAR);
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "") u.searchParams.set(k, String(v));
+    }
+    const r = await fetch(u, { credentials, headers });
+    if (!r.ok) {
+      const body = await r.text().catch(() => "");
+      throw new Error(`${r.status} ${r.statusText} ${u.pathname} ${body.slice(0, 200)}`);
+    }
+    return r;
+  };
+
+  // ---------- issues ----------
+  const issues = [];
+  for (let page = 1; ; page++) {
+    const j = await (await api("/api/issues/search", {
+      rules: RULES, types: TYPES, ps: PS, p: page
+    })).json();
+    const batch = j.issues || [];
+    issues.push(...batch);
+    if (batch.length < PS) break;
+  }
+  console.log(`issues: ${issues.length}`);
+
+  // ---------- unique files ----------
+  const keyOf = (pr, br, comp) => `${pr || ""}\u0000${br || ""}\u0000${comp}`;
+  const files = new Map();
+  for (const i of issues) {
+    const k = keyOf(i.pullRequest, i.branch, i.component);
+    if (!files.has(k)) files.set(k, {
+      component: i.component,
+      project: i.project,
+      branch: i.branch || "",
+      pullRequest: i.pullRequest || ""
+    });
+  }
+  const list = [...files.values()];
+  console.log(`unique files: ${list.length}`);
+
+  // ---------- sequential fetch ----------
+  const records = [{
+    type: "meta",
+    date: new Date().toISOString(),
+    rules: RULES,
+    issues: issues.length,
+    files: list.length
+  }];
+  const errors = [];
+  const usedPaths = new Set();
+  const pathByKey = new Map();
+
+  for (let n = 0; n < list.length; n++) {
+    const f = list[n];
+    try {
+      const text = await (await api("/api/sources/raw", {
+        key: f.component,
+        branch: f.branch || null,
+        pullRequest: f.pullRequest || null
+      })).text();
+
+      const p = uniquePath(bundlePath(f));
+      pathByKey.set(keyOf(f.pullRequest, f.branch, f.component), p);
+      records.push({
+        type: "file",
+        path: p,
+        project: f.project,
+        component: f.component,
+        branch: f.branch,
+        pullRequest: f.pullRequest,
+        text
+      });
+    } catch (e) {
+      errors.push({
+        component: f.component,
+        branch: f.branch,
+        pullRequest: f.pullRequest,
+        error: String(e.message || e)
+      });
+    }
+    if ((n + 1) % 25 === 0 || n + 1 === list.length) {
+      console.log(`${n + 1}/${list.length}`);
+    }
+  }
+
+  // ---------- findings / metadata ----------
+  const findings = issues.map(i => {
+    const k = keyOf(i.pullRequest, i.branch, i.component);
+    return {
+      project: i.project,
+      component: i.component,
+      path: pathByKey.get(k) || bundlePath({
+        component: i.component,
+        project: i.project,
+        branch: i.branch || "",
+        pullRequest: i.pullRequest || ""
+      }),
+      line: i.line,
+      rule: i.rule,
+      severity: i.severity,
+      type: i.type,
+      status: i.status,
+      message: i.message,
+      branch: i.branch || "",
+      pullRequest: i.pullRequest || ""
+    };
+  });
+
+  records.push({
+    type: "file",
+    path: uniquePath("findings.json"),
+    text: JSON.stringify(findings, null, 2)
+  });
+  records.push({
+    type: "file",
+    path: uniquePath("README.txt"),
+    text: [
+      "SonarQube secrets export",
+      `date: ${new Date().toISOString()}`,
+      `rules: ${RULES}`,
+      `issues: ${issues.length}`,
+      `files: ${list.length}`,
+      `errors: ${errors.length}`,
+      "",
+      "Each JSONL line is {type:'file', path, text}.",
+      "Extract with the Python script; paths recreate project/branch/file."
+    ].join("\n")
+  });
+  if (errors.length) {
+    records.push({
+      type: "file",
+      path: uniquePath("errors.json"),
+      text: JSON.stringify(errors, null, 2)
+    });
+  }
+
+  // ---------- native gzip ----------
+  const jsonl = new Blob(
+    records.map(r => JSON.stringify(r) + "\n"),
+    { type: "application/x-ndjson" }
+  );
+
+  let blob, ext;
+  if (typeof CompressionStream !== "undefined") {
+    blob = await new Response(jsonl.stream().pipeThrough(new CompressionStream("gzip"))).blob();
+    ext = ".jsonl.gz";
+  } else {
+    blob = jsonl;
+    ext = ".jsonl";
+  }
+
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `sonarqube-secrets-${new Date().toISOString().slice(0, 10)}${ext}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+
+  console.log(`records=${records.length} size=${blob.size}`);
+  return { issues: issues.length, files: list.length, errors, blob };
+
+  // ---------- helpers ----------
+  function bundlePath(f) {
+    const project = sanitize(f.project || "unknown");
+    let path = f.component.startsWith((f.project || "") + ":")
+      ? f.component.slice((f.project || "").length + 1)
+      : f.component;
+    path = path.replace(/\\/g, "/").replace(/^\/+/, "");
+    const parts = path.split("/")
+      .filter(p => p && p !== "." && p !== "..")
+      .map(sanitize);
+    const branchDir = f.pullRequest
+      ? `pr-${sanitize(f.pullRequest)}`
+      : sanitize(f.branch || "default");
+    return `${project}/${branchDir}/${parts.join("/")}`;
+  }
+
+  function sanitize(s) {
+    let x = String(s)
+      .replace(/[<>:"\\|?*\x00-\x1f]/g, "_")
+      .replace(/^\.+$/, "_")
+      .slice(0, 120);
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(x)) x = "_" + x;
+    return x || "unknown";
+  }
+
+  function uniquePath(p) {
+    if (!usedPaths.has(p)) { usedPaths.add(p); return p; }
+    const slash = p.lastIndexOf("/");
+    const dir = slash >= 0 ? p.slice(0, slash + 1) : "";
+    const file = slash >= 0 ? p.slice(slash + 1) : p;
+    const dot = file.lastIndexOf(".");
+    const base = dot > 0 ? file.slice(0, dot) : file;
+    const ext = dot > 0 ? file.slice(dot) : "";
+    let n = 2;
+    while (usedPaths.has(`${dir}${base}__${n}${ext}`)) n++;
+    const out = `${dir}${base}__${n}${ext}`;
+    usedPaths.add(out);
+    return out;
+  }
+})();

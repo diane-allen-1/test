@@ -279,3 +279,145 @@ const key = t => `${t.repo}|${t.image}|${t.tag}`;
 ```
 
  Then onlyInA / onlyInB gives the targets that are not in both result sets.
+
+
+
+
+ Use the same query and options for both tokens; otherwise the difference is the query, not the token. Then compare by
+ a stable key.
+
+```javascript
+const [arrA, arrB] = await Promise.all([a, b]);
+
+// Match-level identity. Adjust fields for your scope.
+const key = r => [
+  r.project_id ?? "",
+  r.path ?? "",
+  r.ref ?? "",
+  r.startline ?? ""
+].join("|");
+
+const mapA = new Map(arrA.map(r => [key(r), r]));
+const mapB = new Map(arrB.map(r => [key(r), r]));
+
+const onlyA = [...mapA]
+  .filter(([k]) => !mapB.has(k))
+  .map(([, r]) => r);
+
+const onlyB = [...mapB]
+  .filter(([k]) => !mapA.has(k))
+  .map(([, r]) => r);
+
+const both = [...mapA.keys()].filter(k => mapB.has(k)).length;
+
+console.log({
+  tokenA: arrA.length,
+  tokenB: arrB.length,
+  onlyA: onlyA.length,
+  onlyB: onlyB.length,
+  both
+});
+
+console.table(onlyA.map(r => ({
+  project_id: r.project_id,
+  path: r.path,
+  line: r.startline,
+  ref: r.ref
+})));
+
+console.table(onlyB.map(r => ({
+  project_id: r.project_id,
+  path: r.path,
+  line: r.startline,
+  ref: r.ref
+})));
+```
+
+ Choose the right unique key
+
+ Match-level — different lines count separately:
+
+```javascript
+const key = r => `${r.project_id}|${r.path}|${r.ref}|${r.startline}`;
+```
+
+ File-level — one entry per file:
+
+```javascript
+const key = r => `${r.project_id}|${r.path}|${r.ref}`;
+```
+
+ Project-level — one entry per project:
+
+```javascript
+const key = r => String(r.project_id);
+```
+
+ For your GitLab blob search, project_id|path|ref|startline is usually correct.
+
+ If you want only results unique to token A
+
+```javascript
+const onlyA = [...mapA]
+  .filter(([k]) => !mapB.has(k))
+  .map(([, r]) => r);
+```
+
+ If you want the symmetric difference
+
+```javascript
+const uniqueToEither = [...onlyA, ...onlyB];
+console.table(uniqueToEither);
+```
+
+ If the search helper caches glpat
+
+ The function uses a global:
+
+```javascript
+let glpat = null;
+```
+
+ So reset it between tokens:
+
+```javascript
+glpat = tokenA;
+const a = await search(query, options);
+
+glpat = tokenB;
+const b = await search(query, options);
+```
+
+ Better: modify search to accept a token:
+
+```javascript
+async function search(query, opts = {}, token = null) {
+  const authToken = token || opts.token || glpat || prompt("glpat:");
+  // use authToken instead of glpat
+}
+```
+
+ Then:
+
+```javascript
+const [a, b] = await Promise.all([
+  search(query, options, tokenA),
+  search(query, options, tokenB)
+]);
+```
+
+ Important
+
+ - Use identical query, scope, searchType, ref, and page limits for both tokens.
+ - GitLab search only returns projects the token can read, so onlyB can mean “token B cannot see this project,” not
+   “the code exists only there.”
+ - Deduplicate within each array before comparing if the API can return duplicates:
+
+```javascript
+const dedupe = arr => [
+  ...new Map(arr.map(r => [key(r), r])).values()
+];
+
+const arrA = dedupe(rawA);
+const arrB = dedupe(rawB);
+```

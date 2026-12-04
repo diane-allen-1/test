@@ -50,17 +50,12 @@
   const list = [...files.values()];
   console.log(`unique files: ${list.length}`);
 
-  // ---------- sequential fetch ----------
-  const records = [{
-    type: "meta",
-    date: new Date().toISOString(),
-    rules: RULES,
-    issues: issues.length,
-    files: list.length
-  }];
+  // ---------- tar entries + sequential fetch ----------
+  const chunks = [];
   const errors = [];
   const usedPaths = new Set();
   const pathByKey = new Map();
+  const enc = new TextEncoder();
 
   for (let n = 0; n < list.length; n++) {
     const f = list[n];
@@ -73,15 +68,7 @@
 
       const p = uniquePath(bundlePath(f));
       pathByKey.set(keyOf(f.pullRequest, f.branch, f.component), p);
-      records.push({
-        type: "file",
-        path: p,
-        project: f.project,
-        component: f.component,
-        branch: f.branch,
-        pullRequest: f.pullRequest,
-        text
-      });
+      addTar(chunks, p, enc.encode(text));
     } catch (e) {
       errors.push({
         component: f.component,
@@ -118,47 +105,34 @@
     };
   });
 
-  records.push({
-    type: "file",
-    path: uniquePath("findings.json"),
-    text: JSON.stringify(findings, null, 2)
-  });
-  records.push({
-    type: "file",
-    path: uniquePath("README.txt"),
-    text: [
-      "SonarQube secrets export",
-      `date: ${new Date().toISOString()}`,
-      `rules: ${RULES}`,
-      `issues: ${issues.length}`,
-      `files: ${list.length}`,
-      `errors: ${errors.length}`,
-      "",
-      "Each JSONL line is {type:'file', path, text}.",
-      "Extract with the Python script; paths recreate project/branch/file."
-    ].join("\n")
-  });
+  addTar(chunks, uniquePath("findings.json"), enc.encode(JSON.stringify(findings, null, 2)));
+  addTar(chunks, uniquePath("README.txt"), enc.encode([
+    "SonarQube secrets export",
+    `date: ${new Date().toISOString()}`,
+    `rules: ${RULES}`,
+    `issues: ${issues.length}`,
+    `files: ${list.length}`,
+    `errors: ${errors.length}`,
+    "",
+    "Extract with: tar -xzf <file>.tar.gz",
+    "Paths are project/branch/path/to/file (PRs under pr-<id>/)."
+  ].join("\n")));
   if (errors.length) {
-    records.push({
-      type: "file",
-      path: uniquePath("errors.json"),
-      text: JSON.stringify(errors, null, 2)
-    });
+    addTar(chunks, uniquePath("errors.json"), enc.encode(JSON.stringify(errors, null, 2)));
   }
 
-  // ---------- native gzip ----------
-  const jsonl = new Blob(
-    records.map(r => JSON.stringify(r) + "\n"),
-    { type: "application/x-ndjson" }
-  );
+  // tar EOF: two zero blocks
+  chunks.push(new Uint8Array(1024));
 
+  // ---------- gzip ----------
+  const tarBlob = new Blob(chunks, { type: "application/x-tar" });
   let blob, ext;
   if (typeof CompressionStream !== "undefined") {
-    blob = await new Response(jsonl.stream().pipeThrough(new CompressionStream("gzip"))).blob();
-    ext = ".jsonl.gz";
+    blob = await new Response(tarBlob.stream().pipeThrough(new CompressionStream("gzip"))).blob();
+    ext = ".tar.gz";
   } else {
-    blob = jsonl;
-    ext = ".jsonl";
+    blob = tarBlob;
+    ext = ".tar";
   }
 
   const a = document.createElement("a");
@@ -169,7 +143,7 @@
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 
-  console.log(`records=${records.length} size=${blob.size}`);
+  console.log(`entries=${list.length + 2 + (errors.length ? 1 : 0)} size=${blob.size}`);
   return { issues: issues.length, files: list.length, errors, blob };
 
   // ---------- helpers ----------
@@ -210,5 +184,56 @@
     const out = `${dir}${base}__${n}${ext}`;
     usedPaths.add(out);
     return out;
+  }
+
+  // ---------- minimal ustar writer ----------
+  function addTar(out, path, data) {
+    if (data.length > 0o77777777777) throw new Error("file too large for ustar");
+    out.push(tarHeader(path, data.length));
+    out.push(data);
+    const pad = (512 - (data.length % 512)) % 512;
+    if (pad) out.push(new Uint8Array(pad));
+  }
+
+  function tarName(path) {
+    path = path.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (path.length <= 100) return { name: path, prefix: "" };
+    for (let i = path.length - 1; i > 0; i--) {
+      if (path[i] === "/") {
+        const prefix = path.slice(0, i);
+        const name = path.slice(i + 1);
+        if (name.length <= 100 && prefix.length <= 155) return { name, prefix };
+      }
+    }
+    return { name: path.slice(-100), prefix: "" };
+  }
+
+  function tarHeader(path, size) {
+    const { name, prefix } = tarName(path);
+    const h = new Uint8Array(512);
+    const put = (s, off, len) => {
+      const b = enc.encode(s);
+      h.set(b.subarray(0, len), off);
+    };
+    put(name, 0, 100);
+    put("0000644", 100, 8);
+    put("0000000", 108, 8);
+    put("0000000", 116, 8);
+    put(size.toString(8).padStart(11, "0"), 124, 12);
+    put(Math.floor(Date.now() / 1000).toString(8).padStart(11, "0"), 136, 12);
+    h.fill(0x20, 148, 156);   // checksum field = spaces
+    h[156] = 0x30;            // regular file
+    put("ustar", 257, 6);     // magic + NUL
+    put("00", 263, 2);
+    put("root", 265, 32);
+    put("root", 297, 32);
+    put(prefix, 345, 155);
+
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += h[i];
+    put(sum.toString(8).padStart(6, "0"), 148, 6);
+    h[154] = 0;
+    h[155] = 0x20;
+    return h;
   }
 })();

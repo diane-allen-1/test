@@ -188,3 +188,94 @@ await search("AKIA", { searchType: "zoekt", include: ["lang:python", "-file:test
 
  Sources: Advanced search syntax (https://docs.gitlab.com/user/search/advanced_search/#syntax), Exact code search
  syntax (https://docs.gitlab.com/user/search/exact_code_search/#syntax).
+
+
+
+
+ For arrays of primitives, use a Set:
+
+```javascript
+const a = ["x", "y", "z"];
+const b = ["y", "z", "w"];
+
+const setA = new Set(a);
+const setB = new Set(b);
+
+const onlyInA = a.filter(x => !setB.has(x)); // ["x"]
+const onlyInB = b.filter(x => !setA.has(x)); // ["w"]
+
+// Unique items that are in exactly one of the two arrays
+const symmetricDifference = [...onlyInA, ...onlyInB]; // ["x", "w"]
+```
+
+ Arrays of objects
+
+ Object identity does not work with Set. Compare by a key:
+
+```javascript
+const a = [
+  { repo: "r1", image: "app1", tag: "1.0" },
+  { repo: "r2", image: "app2", tag: "2.0" }
+];
+
+const b = [
+  { repo: "r2", image: "app2", tag: "2.0" },
+  { repo: "r3", image: "app3", tag: "3.0" }
+];
+
+const key = x => `${x.repo}|${x.image}|${x.tag}`;
+
+const setA = new Set(a.map(key));
+const setB = new Set(b.map(key));
+
+const onlyInA = a.filter(x => !setB.has(key(x)));
+const onlyInB = b.filter(x => !setA.has(key(x)));
+
+const symmetricDifference = [...onlyInA, ...onlyInB];
+
+console.table(symmetricDifference);
+```
+
+ Result:
+
+```text
+r1/app1:1.0
+r3/app3:3.0
+```
+
+ If you want unique results only
+
+ If an array can contain duplicate keys:
+
+```javascript
+const uniqueByKey = arr => [
+  ...new Map(arr.map(x => [key(x), x])).values()
+];
+
+const uniqueOnlyInA = uniqueByKey(onlyInA);
+const uniqueOnlyInB = uniqueByKey(onlyInB);
+const uniqueSymmetricDifference = [
+  ...uniqueOnlyInA,
+  ...uniqueOnlyInB
+];
+```
+
+ If you only want “in A but not in B”
+
+```javascript
+const onlyInA = a.filter(x => !setB.has(key(x)));
+```
+
+ If you want items present in both
+
+```javascript
+const intersection = a.filter(x => setB.has(key(x)));
+```
+
+ For your Docker scan arrays, use:
+
+```javascript
+const key = t => `${t.repo}|${t.image}|${t.tag}`;
+```
+
+ Then onlyInA / onlyInB gives the targets that are not in both result sets.

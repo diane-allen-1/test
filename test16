@@ -1,0 +1,465 @@
+(async () => {
+  const BASE = (prompt("GitLab base URL:", location.origin) || location.origin)
+    .replace(/\/+$/, "");
+
+  const raw = prompt("Paste glpat tokens (one per line or JSON array):");
+  if (!raw) return;
+
+  let tokenInput;
+  try {
+    tokenInput = raw.trim().startsWith("[")
+      ? JSON.parse(raw)
+      : raw.split(/\s+/);
+  } catch (e) {
+    console.error("Invalid token list", e);
+    return;
+  }
+
+  const uniqueTokens = [
+    ...new Set(tokenInput.map(t => String(t).trim()).filter(Boolean))
+  ];
+
+  const SHOW_VALUES = confirm("Include variable values in the output?");
+  const COLLECT_TRIGGERS = confirm("Collect pipeline trigger tokens?");
+  const COLLECT_HOOKS = confirm("Collect webhook URLs/tokens?");
+  const SLEEP_MS = 150;
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  const rows = [];
+  const errors = [];
+  const tokenInfo = [];
+  const tokens = [];
+
+  async function api(path, token, label, opts = {}, retry = 0) {
+    await sleep(SLEEP_MS);
+
+    let res;
+    try {
+      res = await fetch(BASE + path, {
+        credentials: "omit",
+        ...opts,
+        headers: {
+          Accept: "application/json",
+          "PRIVATE-TOKEN": token,
+          ...(opts.headers || {})
+        }
+      });
+    } catch (e) {
+      errors.push({ token: label, path, error: e.message });
+      return { ok: false, status: 0, error: e.message };
+    }
+
+    if (res.status === 429 && retry < 1) {
+      const wait = Math.max(1, Number(res.headers.get("retry-after") || 5)) * 1000;
+      await sleep(wait);
+      return api(path, token, label, opts, retry + 1);
+    }
+
+    const text = await res.text();
+    let body = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {}
+
+    if (!res.ok) {
+      return { ok: false, status: res.status, body, error: text.slice(0, 300) };
+    }
+
+    return { ok: true, status: res.status, body, headers: res.headers };
+  }
+
+  async function getAll(path, token, label) {
+    const out = [];
+    let page = 1;
+
+    while (true) {
+      const sep = path.includes("?") ? "&" : "?";
+      const r = await api(
+        `${path}${sep}per_page=100&page=${page}`,
+        token,
+        label
+      );
+
+      if (!r.ok) {
+        return { ok: false, status: r.status, error: r.error, data: out };
+      }
+
+      const batch = Array.isArray(r.body) ? r.body : [];
+      out.push(...batch);
+
+      const next = r.headers?.get("x-next-page");
+      if (!next) break;
+      page = Number(next);
+    }
+
+    return { ok: true, data: out };
+  }
+
+  // 1. Validate tokens and collect scopes/roles
+  for (let i = 0; i < uniqueTokens.length; i++) {
+    const token = uniqueTokens[i];
+    const label = `T${i + 1}`;
+
+    const me = await api("/api/v4/user", token, label);
+    const self = await api("/api/v4/personal_access_tokens/self", token, label);
+
+    if (!me.ok && !self.ok) {
+      errors.push({
+        token: label,
+        path: "/user",
+        status: me.status,
+        error: me.error || self.error
+      });
+      continue;
+    }
+
+    const user = me.ok ? me.body : null;
+    const info = self.ok ? self.body : null;
+    const scopes = info?.scopes || null;
+
+    if (info?.active === false) {
+      errors.push({ token: label, error: "inactive token" });
+      continue;
+    }
+
+    if (info?.expires_at && new Date(info.expires_at) < new Date()) {
+      errors.push({ token: label, error: `expired ${info.expires_at}` });
+      continue;
+    }
+
+    if (scopes && !scopes.includes("api") && !scopes.includes("read_api")) {
+      errors.push({
+        token: label,
+        error: `missing api/read_api scope: ${scopes.join(",")}`
+      });
+      continue;
+    }
+
+    const entry = {
+      token,
+      label,
+      username: user?.username || info?.username || `user_id:${info?.user_id || "?"}`,
+      isAdmin: !!user?.is_admin,
+      scopes
+    };
+
+    tokens.push(entry);
+    tokenInfo.push({
+      label: entry.label,
+      username: entry.username,
+      isAdmin: entry.isAdmin,
+      scopes: entry.scopes
+    });
+  }
+
+  console.log("Valid tokens:", tokenInfo);
+
+  if (!tokens.length) {
+    console.table(errors);
+    return;
+  }
+
+  // An admin sees all groups/projects; use one admin token for discovery.
+  const adminToken = tokens.find(t => t.isAdmin);
+  const discoveryTokens = adminToken ? [adminToken] : tokens;
+
+  // 2. Instance-level variables (admin only)
+  let instanceDone = false;
+
+  for (const t of tokens) {
+    if (instanceDone) break;
+
+    const r = await getAll("/api/v4/admin/ci/variables", t.token, t.label);
+
+    if (r.ok) {
+      instanceDone = true;
+
+      for (const v of r.data) {
+        rows.push({
+          token: t.label,
+          scope: "instance",
+          key: v.key,
+          value: SHOW_VALUES ? v.value : "***",
+          variable_type: v.variable_type,
+          environment_scope: v.environment_scope,
+          protected: v.protected,
+          masked: v.masked,
+          hidden: v.hidden,
+          raw: v.raw,
+          description: v.description
+        });
+      }
+    } else if (r.status !== 403) {
+      errors.push({
+        token: t.label,
+        path: "/admin/ci/variables",
+        status: r.status,
+        error: r.error
+      });
+    }
+  }
+
+  // 3. Group variables (Owner required)
+  const seenGroups = new Set();
+
+  for (const t of discoveryTokens) {
+    const path = t.isAdmin
+      ? "/api/v4/groups?all_available=true"
+      : "/api/v4/groups?min_access_level=50";
+
+    const g = await getAll(path, t.token, t.label);
+
+    if (!g.ok) {
+      errors.push({
+        token: t.label,
+        path,
+        status: g.status,
+        error: g.error
+      });
+      continue;
+    }
+
+    for (const group of g.data) {
+      if (seenGroups.has(group.id)) continue;
+      seenGroups.add(group.id);
+
+      const vars = await getAll(
+        `/api/v4/groups/${group.id}/variables`,
+        t.token,
+        t.label
+      );
+
+      if (!vars.ok) {
+        errors.push({
+          token: t.label,
+          group: group.full_path,
+          path: "group variables",
+          status: vars.status,
+          error: vars.error
+        });
+        continue;
+      }
+
+      for (const v of vars.data) {
+        rows.push({
+          token: t.label,
+          scope: "group",
+          group: group.full_path,
+          key: v.key,
+          value: SHOW_VALUES ? v.value : "***",
+          variable_type: v.variable_type,
+          environment_scope: v.environment_scope,
+          protected: v.protected,
+          masked: v.masked,
+          hidden: v.hidden,
+          raw: v.raw,
+          description: v.description
+        });
+      }
+    }
+  }
+
+  // 4. Project variables (Maintainer+; admin sees all)
+  const seenProjects = new Set();
+
+  for (const t of discoveryTokens) {
+    const path = t.isAdmin
+      ? "/api/v4/projects?per_page=100"
+      : "/api/v4/projects?membership=true&min_access_level=40";
+
+    const p = await getAll(path, t.token, t.label);
+
+    if (!p.ok) {
+      errors.push({
+        token: t.label,
+        path,
+        status: p.status,
+        error: p.error
+      });
+      continue;
+    }
+
+    for (const project of p.data) {
+      if (seenProjects.has(project.id)) continue;
+      seenProjects.add(project.id);
+
+      const vars = await getAll(
+        `/api/v4/projects/${project.id}/variables`,
+        t.token,
+        t.label
+      );
+
+      if (!vars.ok) {
+        errors.push({
+          token: t.label,
+          project: project.path_with_namespace,
+          path: "project variables",
+          status: vars.status,
+          error: vars.error
+        });
+      } else {
+        for (const v of vars.data) {
+          rows.push({
+            token: t.label,
+            scope: "project",
+            project: project.path_with_namespace,
+            project_id: project.id,
+            key: v.key,
+            value: SHOW_VALUES ? v.value : "***",
+            variable_type: v.variable_type,
+            environment_scope: v.environment_scope,
+            protected: v.protected,
+            masked: v.masked,
+            hidden: v.hidden,
+            raw: v.raw,
+            description: v.description
+          });
+        }
+      }
+
+      // Optional: pipeline trigger tokens
+      if (COLLECT_TRIGGERS) {
+        const tr = await getAll(
+          `/api/v4/projects/${project.id}/triggers`,
+          t.token,
+          t.label
+        );
+
+        if (tr.ok) {
+          for (const trigger of tr.data) {
+            rows.push({
+              token: t.label,
+              scope: "project_trigger",
+              project: project.path_with_namespace,
+              project_id: project.id,
+              key: `trigger:${trigger.id}`,
+              value: SHOW_VALUES ? trigger.token : "***",
+              description: trigger.description
+            });
+          }
+        } else if (tr.status !== 403) {
+          errors.push({
+            token: t.label,
+            project: project.path_with_namespace,
+            path: "triggers",
+            status: tr.status,
+            error: tr.error
+          });
+        }
+      }
+
+      // Optional: webhooks
+      if (COLLECT_HOOKS) {
+        const hooks = await getAll(
+          `/api/v4/projects/${project.id}/hooks`,
+          t.token,
+          t.label
+        );
+
+        if (hooks.ok) {
+          for (const hook of hooks.data) {
+            rows.push({
+              token: t.label,
+              scope: "project_webhook",
+              project: project.path_with_namespace,
+              project_id: project.id,
+              key: hook.url,
+              value: SHOW_VALUES ? (hook.token || "") : "***",
+              description: "webhook token"
+            });
+          }
+        } else if (hooks.status !== 403) {
+          errors.push({
+            token: t.label,
+            project: project.path_with_namespace,
+            path: "hooks",
+            status: hooks.status,
+            error: hooks.error
+          });
+        }
+      }
+
+      window.__gitlabVariableRows = rows;
+    }
+  }
+
+  window.__gitlabVariableRows = rows;
+  window.__gitlabVariableErrors = errors;
+
+  console.log({
+    tokens: tokens.length,
+    groups: seenGroups.size,
+    projects: seenProjects.size,
+    rows: rows.length,
+    errors: errors.length
+  });
+
+  console.table(
+    rows.slice(0, 200).map(r => ({
+      token: r.token,
+      scope: r.scope,
+      group: r.group || "",
+      project: r.project || "",
+      key: r.key,
+      value: SHOW_VALUES
+        ? String(r.value ?? "").slice(0, 80)
+        : "***"
+    }))
+  );
+
+  const payload = {
+    generated_at: new Date().toISOString(),
+    tokens: tokenInfo,
+    rows,
+    errors
+  };
+
+  download(
+    JSON.stringify(payload, null, 2),
+    "gitlab-cicd-variables.json",
+    "application/json"
+  );
+
+  download(
+    toCSV(rows),
+    "gitlab-cicd-variables.csv",
+    "text/csv;charset=utf-8"
+  );
+
+  return payload;
+})();
+
+function toCSV(rows) {
+  const headers = [...new Set(rows.flatMap(r => Object.keys(r)))];
+
+  const esc = v => {
+    if (v == null) return "";
+    const s = typeof v === "object" ? JSON.stringify(v) : String(v);
+    return /[",\n;]/.test(s)
+      ? `"${s.replace(/"/g, '""')}"`
+      : s;
+  };
+
+  return [
+    headers.join(","),
+    ...rows.map(r => headers.map(h => esc(r[h])).join(","))
+  ].join("\n");
+}
+
+function download(content, filename, type) {
+  const blob = new Blob(
+    [type.includes("csv") ? "\uFEFF" + content : content],
+    { type }
+  );
+
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}

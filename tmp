@@ -1,0 +1,188 @@
+import base64, sys, zlib, webbrowser
+from pathlib import Path
+
+S=57; D=274; V=10; CHUNK=240; DELAY=2000
+BLOCKS=[(86,68),(86,68),(87,69),(87,69)]
+ECN=18
+
+X=[0]*512; L=[0]*256; x=1
+for i in range(255):
+    X[i]=x; L[x]=i; x<<=1
+    if x&0x100: x^=0x11d
+for i in range(255,512): X[i]=X[i-255]
+
+def mul(a,b): return 0 if not a or not b else X[L[a]+L[b]]
+
+def gen(n):
+    g=[1]
+    for i in range(n):
+        h=[0]*(len(g)+1)
+        for j,c in enumerate(g):
+            h[j]^=c; h[j+1]^=mul(c,X[i])
+        g=h
+    return g
+
+GEN=gen(ECN)
+
+def ec(d,n=ECN):
+    r=d+[0]*n
+    for i in range(len(d)):
+        f=r[i]
+        if f:
+            for j,c in enumerate(GEN): r[i+j]^=mul(c,f)
+    return r[-n:]
+
+def data(p):
+    if len(p)>271: raise ValueError(len(p))
+    b=[]
+    def q(v,n):
+        for i in range(n-1,-1,-1): b.append((v>>i)&1)
+    q(4,4); q(len(p),16)
+    for c in p: q(c,8)
+    b += [0]*min(4,D*8-len(b))
+    b += [0]*((-len(b))%8)
+    o=[]
+    for i in range(0,len(b),8):
+        v=0
+        for c in b[i:i+8]: v=(v<<1)|c
+        o.append(v)
+    for i in range(D-len(o)): o.append((0xEC,0x11)[i%2])
+    return o
+
+def fmt(d):
+    v=d<<10
+    while v.bit_length()>=11: v^=1335<<(v.bit_length()-11)
+    return ((d<<10)|v)^21522
+
+def vfmt(v):
+    d=v<<12
+    while d.bit_length()>=13: d^=0x1F25<<(d.bit_length()-13)
+    return (v<<12)|d
+
+def finder(a,r,c):
+    for y in range(-1,8):
+        for x in range(-1,8):
+            rr=r+y; cc=c+x
+            if 0<=rr<S and 0<=cc<S:
+                a[rr][cc]=((0<=y<=6 and x in(0,6)) or (0<=x<=6 and y in(0,6)) or (2<=y<=4 and 2<=x<=4))
+
+def matrix(p):
+    a=[[None]*S for _ in range(S)]
+    finder(a,0,0); finder(a,0,S-7); finder(a,S-7,0)
+
+    pos=[6,28,50]
+    for r in pos:
+        for c in pos:
+            if a[r][c] is not None: continue
+            for y in range(-2,3):
+                for x in range(-2,3):
+                    a[r+y][c+x]=(y in(-2,2) or x in(-2,2) or (y==0 and x==0))
+
+    for i in range(8,S-8):
+        if a[6][i] is None: a[6][i]=i%2==0
+        if a[i][6] is None: a[i][6]=i%2==0
+
+    for i in range(15):
+        if i<6: r,c=i,8
+        elif i<8: r,c=i+1,8
+        else: r,c=S-15+i,8
+        a[r][c]=False
+    for i in range(15):
+        if i<8: r,c=8,S-i-1
+        elif i<9: r,c=8,15-i
+        else: r,c=8,15-i-1
+        a[r][c]=False
+
+    a[S-8][8]=True
+
+    bits=fmt((1<<3)|0)
+    for i in range(15):
+        v=((bits>>i)&1)==1
+        if i<6: r,c=i,8
+        elif i<8: r,c=i+1,8
+        else: r,c=S-15+i,8
+        a[r][c]=v
+    for i in range(15):
+        v=((bits>>i)&1)==1
+        if i<8: r,c=8,S-i-1
+        elif i<9: r,c=8,15-i
+        else: r,c=8,15-i-1
+        a[r][c]=v
+
+    bits=vfmt(V)
+    for i in range(18):
+        v=((bits>>i)&1)==1
+        a[i//3][S-11+i%3]=v
+        a[S-11+i%3][i//3]=v
+
+    d=data(p)
+    blocks=[]; pos=0
+    for total,dlen in BLOCKS:
+        blk=d[pos:pos+dlen]; pos+=dlen
+        blocks.append((blk,ec(blk)))
+
+    cw=[]
+    for i in range(max(len(x[0]) for x in blocks)):
+        for blk,_ in blocks:
+            if i<len(blk): cw.append(blk[i])
+    for i in range(ECN):
+        for _,e in blocks: cw.append(e[i])
+
+    row=S-1; inc=-1; bi=7; byi=0
+    for col in range(S-1,0,-2):
+        if col<=6: col-=1
+        while True:
+            for c in (col,col-1):
+                if a[row][c] is None:
+                    d=((cw[byi]>>bi)&1)==1 if byi<len(cw) else False
+                    if (row+c)%2==0: d=not d
+                    a[row][c]=d
+                    bi-=1
+                    if bi<0: byi+=1; bi=7
+            row+=inc
+            if row<0 or row>=S:
+                row-=inc; inc=-inc; break
+    return a
+
+def svg(a):
+    b=4; n=len(a)+2*b; path=[]
+    for y,row in enumerate(a):
+        for x,v in enumerate(row):
+            if v: path.append(f"M{x+b} {y+b}h1v1h-1z")
+    return (f'<svg viewBox="0 0 {n} {n}" xmlns="http://www.w3.org/2000/svg" '
+            f'shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff"/>'
+            f'<path d="{"".join(path)}" fill="#000"/></svg>')
+
+src=Path(sys.argv[1] if len(sys.argv)>1 else input("File: ").strip())
+raw=src.read_bytes()
+b64=base64.b64encode(raw).decode("ascii")
+chunks=[b64[i:i+CHUNK] for i in range(0,len(b64),CHUNK)]
+total=len(chunks)
+
+frames=[]
+for i,c in enumerate(chunks,1):
+    crc=f"{zlib.crc32(c.encode()):08x}"
+    payload=f"QREX|{total}|{i}|{crc}|{c}".encode("ascii")
+    if len(payload)>271: raise SystemExit(f"chunk {i} too large: {len(payload)}")
+    frames.append(svg(matrix(payload)))
+
+html=f"""<!doctype html><meta charset="utf-8"><title>QR frames</title>
+<style>
+html,body{{margin:0;height:100%;background:#fff;overflow:hidden}}
+#w{{width:100vw;height:100vh;display:flex;align-items:center;justify-content:center}}
+svg{{display:none;width:94vmin;height:94vmin}}svg.on{{display:block}}
+#c{{position:fixed;bottom:1vh;left:0;right:0;text-align:center;font:16px monospace;color:#000}}
+</style>
+<div id="w">{''.join(frames)}</div><div id="c"></div>
+<script>
+const f=[...document.querySelectorAll('svg')],c=document.getElementById('c');let i=0;
+function s(){{f.forEach((x,j)=>x.classList.toggle('on',j===i));c.textContent=`${{i+1}} / ${{f.length}}`;i=(i+1)%f.length}}
+s();setInterval(s,{DELAY});
+document.body.addEventListener('click',async()=>{{await document.documentElement.requestFullscreen?.();try{{await navigator.wakeLock?.request('screen')}}catch(e){{}}}});
+</script>"""
+
+out=Path("qr_frames.html")
+out.write_text(html,encoding="utf-8")
+print(f"{src}: {len(raw)} bytes, {total} frames")
+print(out.resolve())
+webbrowser.open(out.resolve().as_uri())

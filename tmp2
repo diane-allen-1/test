@@ -1,0 +1,29 @@
+scope:          GLOBAL
+plugin:         credentials@2.3.3
+secret-hashed:  U9RPZ/X2D9jtxSxxakJdObnNXwf1+RWYa2ePWJZmf/U=
+fingerprint:    1872362fe03fbfa3326e2724e4265731
+
+scope:          GLOBAL
+plugin:         credentials@2.3.14
+secret-hashed:  U9RPZ/X2D9jtxSxxakJdObnNXwf1+RWYa2ePWJZmf/U=
+fingerprint:    81166f8c49890c42d1cb70c48767e6fd
+
+scope:          GLOBAL
+plugin:         None
+secret-hashed:  U9RPZ/X2D9jtxSxxakJdObnNXwf1+RWYa2ePWJZmf/U=
+fingerprint:    4f8596a8ef1aa7e0090901d9f642bb0c
+
+scope:          SYSTEM
+plugin:         credentials@2.3.3
+secret-hashed:  U9RPZ/X2D9jtxSxxakJdObnNXwf1+RWYa2ePWJZmf/U=
+fingerprint:    6445298938d840e24140213df352003f
+
+scope:          SYSTEM
+plugin:         credentials@2.3.14
+secret-hashed:  U9RPZ/X2D9jtxSxxakJdObnNXwf1+RWYa2ePWJZmf/U=
+fingerprint:    5791b318aef871b9f83f4801621368b0
+
+scope:          SYSTEM
+plugin:         None
+secret-hashed:  U9RPZ/X2D9jtxSxxakJdObnNXwf1+RWYa2ePWJZmf/U=
+fingerprint:    12da9e124268a25c84b06b0de6ee7d7b

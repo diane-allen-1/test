@@ -7,10 +7,72 @@
   const BASE_DELAY_MS = 250;
   const JITTER_MS = 100;
   const MAX_LOG = 16 * 1024 * 1024;
-  const GL_RE = /glpat-[A-Za-z0-9_-]{20,}/g;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const jitter = () => sleep(BASE_DELAY_MS + Math.random() * JITTER_MS);
+
+  const SECRETS = [
+    // GitLab
+    { kind: "gitlab_pat", re: /glpat-[A-Za-z0-9_-]{20,}/g },
+    { kind: "gitlab_runner", re: /glrt-[A-Za-z0-9_-]{20,}/g },
+    { kind: "gitlab_deploy", re: /gldt-[A-Za-z0-9_-]{20,}/g },
+    { kind: "gitlab_trigger", re: /glptt-[A-Za-z0-9_-]{20,}/g },
+
+    // GitHub
+    { kind: "github_pat", re: /github_pat_[A-Za-z0-9_]{20,}/g },
+    { kind: "github_token", re: /gh[pousr]_[A-Za-z0-9_]{20,}/g },
+
+    // HashiCorp Vault
+    { kind: "vault_service", re: /hvs\.[A-Za-z0-9_-]{20,}/g },
+    { kind: "vault_batch", re: /hvb\.[A-Za-z0-9_-]{20,}/g },
+    { kind: "vault_recovery", re: /hvr\.[A-Za-z0-9_-]{20,}/g },
+
+    // Terraform Cloud / Enterprise
+    { kind: "terraform_cloud", re: /atlasv1\.[A-Za-z0-9_-]{40,}/g },
+
+    // Cloud
+    { kind: "aws_access_key", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
+    { kind: "gcp_api_key", re: /AIza[0-9A-Za-z_-]{35}/g },
+
+    // Messaging
+    { kind: "slack_token", re: /xox[baprs]-[A-Za-z0-9-]{10,}/g },
+
+    // Generic private key material
+    {
+      kind: "private_key",
+      re: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+    },
+
+    // Argo CD commonly uses a JWT. Require context to reduce noise.
+    {
+      kind: "jwt",
+      re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+      context: /argo|argocd|bearer|jwt|oidc|authorization/i,
+    },
+
+    // Provider-specific key/value pairs, including formats without a fixed prefix.
+    {
+      kind: "provider_secret",
+      re: /\b(
+        VAULT_TOKEN|VAULT_SECRET_ID|VAULT_APPROLE_SECRET_ID|
+        CONSUL_HTTP_TOKEN|NOMAD_TOKEN|
+        TF_TOKEN|TFE_TOKEN|TFC_TOKEN|ATLAS_TOKEN|
+        ARGOCD_AUTH_TOKEN|ARGOCD_TOKEN|ARGO_TOKEN|
+        AWS_SECRET_ACCESS_KEY|AZURE_CLIENT_SECRET|
+        GITLAB_TOKEN|GITLAB_PAT|GLPAT|
+        CYBERARK_[A-Z_]+|PVWA|CCP|AIM
+      )\b["']?\s*[:=]\s*["']?([^\s"',}]{4,})/gix,
+      group: 2,
+      skip: (v) =>
+        /^\$|^\{\{|^\[MASKED\]|^<|^\*+$|^REPLACE/i.test(v),
+    },
+
+    // CyberArk endpoints often reveal PVWA/AIM/CCP context even without a token format.
+    {
+      kind: "cyberark_url",
+      re: /\bhttps?:\/\/[^\s"'<>]*(?:cyberark|pvwa|aim|ccp|cybr)[^\s"'<>]*/gi,
+    },
+  ];
 
   const T = {
     API,
@@ -112,24 +174,38 @@
       }
     },
 
-    report(token, where, context) {
-      if (this.found.has(token)) return;
-      this.found.set(token, { where, context });
+    report(kind, token, where, context) {
+      const key = `${kind}\t${token}`;
+      if (this.found.has(key)) return;
+      this.found.set(key, { kind, token, where, context });
       console.log(
-        `[GLPAT] ${where}\ncontext: ${context}\ntoken:   ${token}`
+        `[${kind}] ${where}\n` +
+        `context: ${context}\n` +
+        `value:   ${token.slice(0, 300)}`
       );
     },
 
     scanText(text, where) {
       const s = String(text || "");
-      for (const m of s.matchAll(GL_RE)) {
-        const start = Math.max(0, m.index - 120);
-        const end = Math.min(s.length, m.index + 200);
-        const context = s
-          .slice(start, end)
-          .replace(/\s+/g, " ")
-          .trim();
-        this.report(m[0], where, context);
+
+      for (const def of SECRETS) {
+        const re = new RegExp(def.re.source, def.re.flags);
+        for (const m of s.matchAll(re)) {
+          const token = def.group ? m[def.group] : m[0];
+          if (!token) continue;
+
+          const start = Math.max(0, m.index - 140);
+          const end = Math.min(s.length, m.index + 240);
+          const context = s
+            .slice(start, end)
+            .replace(/\s+/g, " ")
+            .trim();
+
+          if (def.context && !def.context.test(context)) continue;
+          if (def.skip && def.skip(token)) continue;
+
+          this.report(def.kind, token, where, context);
+        }
       }
     },
 
@@ -155,14 +231,16 @@
       if (!this.found.size) return;
 
       const lines = [];
-      for (const [token, meta] of this.found.entries()) {
-        lines.push(`${token}\t${meta.where}\t${meta.context}`);
+      for (const meta of this.found.values()) {
+        lines.push(
+          `${meta.kind}\t${meta.where}\t${meta.token}\t${meta.context}`
+        );
       }
 
       const blob = new Blob([lines.join("\n")], { type: "text/plain" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = "tower-glpat-hits.txt";
+      a.download = "tower-secret-hits.txt";
       document.body.appendChild(a);
       a.click();
       a.remove();

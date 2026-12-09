@@ -4,6 +4,7 @@
   const MAINTAINER = 40;
   const MAX_LOG = 32 * 1024 * 1024;
   const MAX_HITS = 5000;
+  const MAX_PIPELINES_PER_PROJECT = 20;
   const MAX_JOBS_PER_PIPELINE = 50;
   const DOWNLOAD = true;
 
@@ -29,6 +30,8 @@
   const hits = [];
   const maintainedGroups = new Set();
   const seenPipelines = new Set();
+  const queuedPipelines = new Set();
+  const pipelineCounts = new Map();
 
   const PAT = new RegExp(
     "password|passwd|pwd|secret|token|api[_-]?key|apikey|" +
@@ -107,6 +110,18 @@
       if (!next) break;
       page = parseInt(next, 10);
     }
+  }
+
+  function enqueuePipeline(queue, projectId, pipelineId) {
+    const key = `${projectId}:${pipelineId}`;
+    if (queuedPipelines.has(key) || seenPipelines.has(key)) return;
+
+    const count = pipelineCounts.get(projectId) || 0;
+    if (count >= MAX_PIPELINES_PER_PROJECT) return;
+
+    pipelineCounts.set(projectId, count + 1);
+    queuedPipelines.add(key);
+    queue.push([projectId, pipelineId]);
   }
 
   function inMaintainedGroup(p) {
@@ -279,8 +294,14 @@
 
     const queue = [];
     try {
-      for await (const pl of paged(`projects/${pid}/pipelines`)) {
-        queue.push([pid, pl.id]);
+      let pipelineSeen = 0;
+      for await (const pl of paged(`projects/${pid}/pipelines`, {
+        per_page: MAX_PIPELINES_PER_PROJECT,
+        order_by: "id",
+        sort: "desc",
+      })) {
+        if (pipelineSeen++ >= MAX_PIPELINES_PER_PROJECT) break;
+        enqueuePipeline(queue, pid, pl.id);
       }
     } catch (e) {
       if ([403, 404].includes(e.status)) continue;
@@ -315,7 +336,7 @@
         )) {
           const dp = bridge.downstream_pipeline || {};
           if (dp.project_id && dp.id) {
-            queue.push([dp.project_id, dp.id]);
+            enqueuePipeline(queue, dp.project_id, dp.id);
           }
         }
       } catch (e) {

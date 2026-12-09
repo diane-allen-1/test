@@ -6,29 +6,42 @@
   const MAX_HITS = 5000;
   const DOWNLOAD = true;
 
-  // 250 ms base delay plus up to 100 ms jitter.
+  // 250 ms base plus up to 100 ms of jitter between API requests.
   const BASE_DELAY_MS = 250;
   const JITTER_MS = 100;
 
-  const fallbackBase =
-    (window.gon && window.gon.gitlab_url) || location.origin;
-
+  // Use the current GitLab base, including subpath deployments.
   const BASE = (
-    prompt("GitLab base URL", fallbackBase) || fallbackBase
+    (window.gon && window.gon.gitlab_url) ||
+    location.origin
   ).replace(/\/+$/, "");
 
-  const TOKEN =
-    prompt("GitLab PAT (read_api; leave blank to use this browser session)", "") || "";
+  // Leave blank to use the current browser cookies.
+  const TOKEN = (
+    prompt(
+      "GitLab PAT (glpat-...)\nLeave blank to use current browser cookies.",
+      ""
+    ) || ""
+  ).trim();
 
-  const headers = TOKEN ? { "PRIVATE-TOKEN": TOKEN } : {};
+  const authHeaders = TOKEN ? { "PRIVATE-TOKEN": TOKEN } : {};
   const hits = [];
   const maintainedGroups = new Set();
   const seenPipelines = new Set();
 
-  const PAT = /password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|authorization|bearer|aws_secret|docker_auth|BEGIN\s+[A-Z
-]*PRIVATE\s+KEY|glpat-|xox[baprs]-|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|CI_JOB_TOKEN|CI_DEPLOY_PASSWORD|CI_REGISTRY_PASSWORD/i;
+  const PAT = new RegExp(
+    "password|passwd|pwd|secret|token|api[_-]?key|apikey|" +
+    "access[_-]?key|private[_-]?key|client[_-]?secret|" +
+    "authorization|bearer|aws_secret|docker_auth|" +
+    "BEGIN\\s+[A-Z ]*PRIVATE\\s+KEY|" +
+    "glpat-|xox[baprs]-|AKIA[0-9A-Z]{16}|" +
+    "gh[pousr]_[A-Za-z0-9_]{20,}|" +
+    "CI_JOB_TOKEN|CI_DEPLOY_PASSWORD|CI_REGISTRY_PASSWORD",
+    "i"
+  );
 
-  const VAR = /token|password|passwd|secret|key|credential|auth|aws|docker|ssh|npm|pypi|maven/i;
+  const VAR =
+    /token|password|passwd|secret|key|credential|auth|aws|docker|ssh|npm|pypi|maven/i;
 
   let stopped = false;
   window.stopGitLabScan = () => {
@@ -52,7 +65,7 @@
       const r = await fetch(url, {
         credentials: "include",
         ...opts,
-        headers: { ...headers, ...(opts.headers || {}) },
+        headers: { ...authHeaders, ...(opts.headers || {}) },
       });
 
       if (r.status === 429) {
@@ -171,6 +184,11 @@
     let total = 0;
 
     for (;;) {
+      if (stopped) {
+        await reader.cancel();
+        break;
+      }
+
       const { value, done } = await reader.read();
       if (done) break;
 
@@ -202,7 +220,9 @@
 
     const file = encodeURIComponent(".gitlab-ci.yml");
     const r = await req(
-      apiUrl(`projects/${pid}/repository/files/${file}/raw`, { ref: branch })
+      apiUrl(`projects/${pid}/repository/files/${file}/raw`, {
+        ref: branch,
+      })
     );
 
     if ([403, 404].includes(r.status)) return;
@@ -211,9 +231,28 @@
     }
   }
 
+  // Verify authentication before starting the scan.
+  try {
+    const r = await req(apiUrl("user"));
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const me = await r.json();
+    console.log(
+      `Authenticated as ${me.username} using ` +
+      `${TOKEN ? "PAT" : "browser cookies"}`
+    );
+  } catch (e) {
+    console.error(
+      "Authentication failed. Provide a glpat with read_api if browser cookies are not accepted.",
+      e
+    );
+    return;
+  }
+
   // Groups where the current user is Maintainer/Owner.
   try {
-    for await (const g of paged("groups", { min_access_level: MAINTAINER })) {
+    for await (const g of paged("groups", {
+      min_access_level: MAINTAINER,
+    })) {
       maintainedGroups.add(g.full_path);
     }
     console.log(`Maintained groups: ${maintainedGroups.size}`);
@@ -237,17 +276,15 @@
     await scanVars(pid, path);
     await scanConfig(pid, p);
 
-    let pipelines = [];
+    const queue = [];
     try {
       for await (const pl of paged(`projects/${pid}/pipelines`)) {
-        pipelines.push(pl);
+        queue.push([pid, pl.id]);
       }
     } catch (e) {
       if ([403, 404].includes(e.status)) continue;
       throw e;
     }
-
-    const queue = pipelines.map((pl) => [pid, pl.id]);
 
     while (queue.length && !stopped) {
       const [pp, plid] = queue.shift();

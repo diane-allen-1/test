@@ -4,9 +4,10 @@
   const MAINTAINER = 40;
   const MAX_LOG = 32 * 1024 * 1024;
   const MAX_HITS = 5000;
+  const MAX_JOBS_PER_PIPELINE = 50;
   const DOWNLOAD = true;
 
-  // 250 ms base plus up to 100 ms of jitter between API requests.
+  // 250 ms base plus up to 100 ms jitter between API requests.
   const BASE_DELAY_MS = 250;
   const JITTER_MS = 100;
 
@@ -16,7 +17,7 @@
     location.origin
   ).replace(/\/+$/, "");
 
-  // Leave blank to use the current browser cookies.
+  // Leave blank to use current browser cookies.
   const TOKEN = (
     prompt(
       "GitLab PAT (glpat-...)\nLeave blank to use current browser cookies.",
@@ -231,7 +232,7 @@
     }
   }
 
-  // Verify authentication before starting the scan.
+  // Verify authentication before starting.
   try {
     const r = await req(apiUrl("user"));
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -293,10 +294,15 @@
       seenPipelines.add(key);
 
       try {
+        let jobCount = 0;
         for await (const job of paged(
           `projects/${pp}/pipelines/${plid}/jobs`,
-          { include_retried: "true" }
+          {
+            include_retried: "true",
+            per_page: MAX_JOBS_PER_PIPELINE,
+          }
         )) {
+          if (jobCount++ >= MAX_JOBS_PER_PIPELINE) break;
           await scanTrace(pp, plid, job);
         }
       } catch (e) {

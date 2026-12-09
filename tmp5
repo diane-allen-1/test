@@ -1,0 +1,478 @@
+
+ 00-bootstrap.js
+
+```js
+(() => {
+  const API = `${location.origin}/api/v2`;
+  const BASE_DELAY_MS = 250;
+  const JITTER_MS = 100;
+  const MAX_LOG = 16 * 1024 * 1024;
+  const GL_RE = /glpat-[A-Za-z0-9_-]{20,}/g;
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const jitter = () => sleep(BASE_DELAY_MS + Math.random() * JITTER_MS);
+
+  const T = {
+    API,
+    found: new Map(),
+    jobs: [],
+    stopped: false,
+
+    stop() {
+      this.stopped = true;
+      console.warn("Tower probe stopping after current request");
+    },
+
+    async req(url, opts = {}) {
+      for (;;) {
+        await jitter();
+        const r = await fetch(url, {
+          credentials: "include",
+          ...opts,
+          headers: { ...(opts.headers || {}) },
+        });
+
+        if (r.status === 429) {
+          const wait = parseInt(r.headers.get("Retry-After") || "5", 10);
+          await sleep(wait * 1000);
+          continue;
+        }
+        return r;
+      }
+    },
+
+    apiUrl(path, params = {}) {
+      const u = new URL(
+        `${API}/${path.replace(/^\/+/, "")}`,
+        location.origin
+      );
+      u.searchParams.set("page_size", "100");
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null) {
+          u.searchParams.set(k, String(v));
+        }
+      }
+      return u.href;
+    },
+
+    async getJSON(url) {
+      const r = await this.req(url, {
+        headers: { Accept: "application/json" },
+      });
+      if (!r.ok) {
+        const e = new Error(`${url}: HTTP ${r.status}`);
+        e.status = r.status;
+        throw e;
+      }
+      return r.json();
+    },
+
+    async text(url) {
+      const r = await this.req(url, {
+        headers: { Accept: "text/plain" },
+      });
+      if (!r.ok) return "";
+      return this.readTextLimited(r);
+    },
+
+    async readTextLimited(r, limit = MAX_LOG) {
+      if (!r.body) {
+        return (await r.text()).slice(0, limit);
+      }
+
+      const reader = r.body.getReader();
+      const decoder = new TextDecoder();
+      let out = "";
+      let total = 0;
+
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > limit) {
+          await reader.cancel();
+          break;
+        }
+        out += decoder.decode(value, { stream: true });
+      }
+      return out;
+    },
+
+    async *paged(path, params = {}) {
+      let next = this.apiUrl(path, params);
+
+      for (;;) {
+        if (this.stopped) return;
+        const data = await this.getJSON(next);
+        for (const item of data.results || []) {
+          yield item;
+        }
+        if (!data.next) break;
+        next = new URL(data.next, location.origin).href;
+      }
+    },
+
+    report(token, where, context) {
+      if (this.found.has(token)) return;
+      this.found.set(token, { where, context });
+      console.log(
+        `[GLPAT] ${where}\ncontext: ${context}\ntoken:   ${token}`
+      );
+    },
+
+    scanText(text, where) {
+      const s = String(text || "");
+      for (const m of s.matchAll(GL_RE)) {
+        const start = Math.max(0, m.index - 120);
+        const end = Math.min(s.length, m.index + 200);
+        const context = s
+          .slice(start, end)
+          .replace(/\s+/g, " ")
+          .trim();
+        this.report(m[0], where, context);
+      }
+    },
+
+    scanObject(obj, where) {
+      let text;
+      try {
+        text = typeof obj === "string" ? obj : JSON.stringify(obj);
+      } catch {
+        return;
+      }
+      this.scanText(text, where);
+    },
+
+    scanFields(obj, where, fields) {
+      const selected = {};
+      for (const f of fields) {
+        if (obj[f] !== undefined) selected[f] = obj[f];
+      }
+      this.scanObject(selected, where);
+    },
+
+    download() {
+      if (!this.found.size) return;
+
+      const lines = [];
+      for (const [token, meta] of this.found.entries()) {
+        lines.push(`${token}\t${meta.where}\t${meta.context}`);
+      }
+
+      const blob = new Blob([lines.join("\n")], { type: "text/plain" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "tower-glpat-hits.txt";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    },
+  };
+
+  window.T = T;
+
+  T.ready = (async () => {
+    const me = await T.getJSON(T.apiUrl("me/"));
+    console.log(`Authenticated as ${me.username}`);
+    return me;
+  })().catch((e) => {
+    console.error(
+      "Cookie authentication failed. Paste this in an authenticated Tower tab.",
+      e
+    );
+    throw e;
+  });
+})();
+```
+
+ 01-credential-types.js
+
+ Purpose: identify GitLab credential types and their injector env variable.
+
+```js
+(async () => {
+  await T.ready;
+
+  for await (const ct of T.paged("credential_types/")) {
+    T.scanFields(ct, `credential_type ${ct.id} ${ct.name}`, [
+      "id", "name", "kind", "injectors",
+    ]);
+
+    if (/gitlab/i.test(ct.name || "")) {
+      console.log("GITLAB TYPE", {
+        id: ct.id,
+        name: ct.name,
+        kind: ct.kind,
+        injectors: ct.injectors,
+      });
+    }
+  }
+})().catch((e) => console.error("[01]", e));
+```
+
+ 02-credentials.js
+
+ Purpose: find GitLab credential metadata and any token accidentally exposed in inputs.
+
+```js
+(async () => {
+  await T.ready;
+
+  for await (const c of T.paged("credentials/")) {
+    T.scanFields(c, `credential ${c.id} ${c.name}`, [
+      "id", "name", "kind", "description", "inputs",
+    ]);
+
+    if (/gitlab/i.test(c.name || "") || /gitlab/i.test(c.kind || "")) {
+      console.log("GITLAB CREDENTIAL", {
+        id: c.id,
+        name: c.name,
+        kind: c.kind,
+        credential_type: c.credential_type,
+      });
+    }
+  }
+})().catch((e) => console.error("[02]", e));
+```
+
+ 03-job-templates.js
+
+ Purpose: only template fields that commonly contain leaked tokens.
+
+```js
+(async () => {
+  await T.ready;
+
+  for await (const jt of T.paged("job_templates/")) {
+    T.scanFields(jt, `job_template ${jt.id} ${jt.name}`, [
+      "id", "name", "description", "extra_vars",
+      "survey_spec", "limit",
+    ]);
+  }
+})().catch((e) => console.error("[03]", e));
+```
+
+ 04-workflows-schedules.js
+
+ Purpose: workflow defaults and schedule extras.
+
+```js
+(async () => {
+  await T.ready;
+
+  for await (const w of T.paged("workflow_job_templates/")) {
+    T.scanFields(w, `workflow ${w.id} ${w.name}`, [
+      "id", "name", "description", "extra_vars", "survey_spec",
+    ]);
+  }
+
+  for await (const s of T.paged("schedules/")) {
+    T.scanFields(s, `schedule ${s.id} ${s.name}`, [
+      "id", "name", "extra_data",
+    ]);
+  }
+})().catch((e) => console.error("[04]", e));
+```
+
+ 05-projects-sources.js
+
+ Purpose: SCM URLs and inventory-source variables.
+
+```js
+(async () => {
+  await T.ready;
+
+  for await (const p of T.paged("projects/")) {
+    T.scanFields(p, `project ${p.id} ${p.name}`, [
+      "id", "name", "scm_url", "description",
+    ]);
+  }
+
+  for await (const s of T.paged("inventory_sources/")) {
+    T.scanFields(s, `inventory_source ${s.id} ${s.name}`, [
+      "id", "name", "source", "source_vars", "description",
+    ]);
+  }
+})().catch((e) => console.error("[05]", e));
+```
+
+ 06-inventories-groups.js
+
+ Purpose: inventory/group variables only, not 10k hosts.
+
+```js
+(async () => {
+  await T.ready;
+
+  for await (const i of T.paged("inventories/")) {
+    T.scanFields(i, `inventory ${i.id} ${i.name}`, [
+      "id", "name", "description", "variables",
+    ]);
+  }
+
+  for await (const g of T.paged("groups/")) {
+    T.scanFields(g, `group ${g.id} ${g.name}`, [
+      "id", "name", "inventory", "variables",
+    ]);
+  }
+})().catch((e) => console.error("[06]", e));
+```
+
+ 07-recent-job-stdout.js
+
+ Purpose: only newest job IDs and stdout. Does not fetch events.
+
+```js
+(async () => {
+  await T.ready;
+
+  const MAX_JOBS = 200;
+  T.jobs = [];
+
+  for await (const j of T.paged("jobs/", { order_by: "-id" })) {
+    T.jobs.push(j.id);
+    if (T.jobs.length >= MAX_JOBS) break;
+  }
+
+  console.log(`Scanning ${T.jobs.length} recent jobs`);
+
+  for (const id of T.jobs) {
+    if (T.stopped) break;
+    const text = await T.text(T.apiUrl(`jobs/${id}/stdout/`, { format: "txt" }));
+    T.scanText(text, `job ${id} stdout`);
+  }
+})().catch((e) => console.error("[07]", e));
+```
+
+ 08-job-events.js
+
+ Purpose: only events for jobs already collected by 07. Limit per job.
+
+```js
+(async () => {
+  await T.ready;
+
+  const MAX_JOBS = 20;
+  const MAX_EVENTS_PER_JOB = 200;
+  const ids = (T.jobs || []).slice(0, MAX_JOBS);
+
+  if (!ids.length) {
+    console.warn("Run 07-recent-job-stdout.js first, or set T.jobs.");
+    return;
+  }
+
+  for (const id of ids) {
+    if (T.stopped) break;
+    let n = 0;
+
+    for await (const ev of T.paged("job_events/", { job: id })) {
+      T.scanFields(ev, `job ${id} event ${ev.id || ""}`, [
+        "id", "job", "event", "event_data", "stdout",
+      ]);
+      if (++n >= MAX_EVENTS_PER_JOB) break;
+    }
+  }
+})().catch((e) => console.error("[08]", e));
+```
+
+ 09-project-inventory-updates.js
+
+ Purpose: SCM clone URLs and inventory-source logs.
+
+```js
+(async () => {
+  await T.ready;
+
+  const MAX_UPDATES = 50;
+
+  async function scanUpdates(kind) {
+    const ids = [];
+
+    for await (const u of T.paged(`${kind}/`, { order_by: "-id" })) {
+      ids.push(u.id);
+      if (ids.length >= MAX_UPDATES) break;
+    }
+
+    for (const id of ids) {
+      if (T.stopped) break;
+
+      const text = await T.text(
+        T.apiUrl(`${kind}/${id}/stdout/`, { format: "txt" })
+      );
+      T.scanText(text, `${kind} ${id} stdout`);
+
+      try {
+        for await (const ev of T.paged(`${kind}/${id}/events/`)) {
+          T.scanFields(ev, `${kind} ${id} event ${ev.id || ""}`, [
+            "id", "event", "event_data", "stdout",
+          ]);
+        }
+      } catch (e) {
+        if (![403, 404].includes(e.status)) console.warn(kind, id, e);
+      }
+    }
+  }
+
+  await scanUpdates("project_updates");
+  await scanUpdates("inventory_updates");
+})().catch((e) => console.error("[09]", e));
+```
+
+ 10-settings.js
+
+ Purpose: one small settings/config request.
+
+```js
+(async () => {
+  await T.ready;
+
+  try {
+    T.scanObject(await T.getJSON(T.apiUrl("settings/")), "settings");
+  } catch (e) {
+    if (![403, 404].includes(e.status)) console.warn("settings:", e);
+  }
+
+  try {
+    T.scanObject(await T.getJSON(T.apiUrl("config/")), "config");
+  } catch (e) {
+    if (![403, 404].includes(e.status)) console.warn("config:", e);
+  }
+})().catch((e) => console.error("[10]", e));
+```
+
+ 11-hosts-targeted.js
+
+ Optional. Prompts for one inventory and caps hosts at 200.
+
+```js
+(async () => {
+  await T.ready;
+
+  const inventory = prompt("Inventory ID to inspect (blank cancels)");
+  if (!inventory) return;
+
+  const MAX_HOSTS = 200;
+  let n = 0;
+
+  for await (const h of T.paged("hosts/", { inventory })) {
+    T.scanFields(h, `host ${h.id} ${h.name || ""}`, [
+      "id", "name", "variables",
+    ]);
+    if (++n >= MAX_HOSTS) break;
+  }
+
+  console.log(`Scanned ${n} host(s) from inventory ${inventory}`);
+})().catch((e) => console.error("[11]", e));
+```
+
+ 99-report.js
+
+```js
+(() => {
+  console.log(`Unique glpat tokens: ${T.found.size}`);
+  for (const [token, meta] of T.found.entries()) {
+    console.log(token, meta.where, meta.context);
+  }
+  T.download();
+})();

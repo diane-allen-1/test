@@ -1,0 +1,41 @@
+// Find the session token (g_ck)
+function getUserToken() {
+  return (
+    window.g_ck ||
+    document.querySelector("iframe#gsft_main")?.contentWindow?.g_ck || // Next Experience frame
+    document.getElementById("sysparm_ck")?.value
+  );
+}
+
+async function snGet(table, query, fields, limit = 100) {
+  const token = getUserToken();
+  if (!token) throw new Error("No g_ck found: run this on an instance page while logged in");
+
+  const all = [];
+  for (let offset = 0; ; offset += limit) {
+    const params = new URLSearchParams({
+      sysparm_query: query,
+      sysparm_fields: fields,
+      sysparm_limit: limit,
+      sysparm_offset: offset,
+      sysparm_display_value: "true",
+      sysparm_exclude_reference_link: "true",
+    });
+    const r = await fetch(`/api/now/table/${table}?${params}`, {
+      credentials: "same-origin",            // sends the session cookie
+      headers: { Accept: "application/json", "X-UserToken": token },
+    });
+    if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+    const { result } = await r.json();
+    all.push(...result);
+    if (result.length < limit) return all;
+  }
+}
+
+// Example: search the CMDB
+const servers = await snGet(
+  "cmdb_ci_server",
+  "nameLIKEweb^operational_status=1^ORDERBYname",
+  "sys_id,name,ip_address,os,location,support_group"
+);
+console.table(servers);

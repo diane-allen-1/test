@@ -1,188 +1,49 @@
-// ServiceNow: list all servers related to a Business Application.
-// Paste into the browser console (F12) while on a classic page of your instance,
-// e.g. https://<instance>.service-now.com/cmdb_ci_business_app_list.do
 (async () => {
-  // ===== SETTINGS =====
-  const APP = "MyBusinessApp";   // Business application name (exact, or part of it)
-  const MAX_DEPTH = 4;           // relationship levels to follow below the app
-  const MAX_CIS = 5000;          // safety stop
-  const INCLUDE_VMS = true;      // also list VM instances (cmdb_ci_vm_instance)
-  const DOWNLOAD_CSV = true;     // download results as CSV
-  // ====================
+  const APP = "MyBusinessApp"; // business app name, or its sys_id
+  const LEVELS = 3;            // how many relationship levels to load
 
-  const token =
-    window.g_ck ||
-    document.querySelector("iframe#gsft_main")?.contentWindow?.g_ck ||
-    document.getElementById("sysparm_ck")?.value;
-  if (!token) {
-    console.error("No session token (g_ck) found. Open a classic page such as /cmdb_ci_business_app_list.do and paste again.");
-    return;
-  }
-  const HEADERS = { Accept: "application/json", "X-UserToken": token };
+  const token = window.g_ck || document.querySelector("iframe#gsft_main")?.contentWindow?.g_ck;
+  if (!token) return console.error("No session token found. Open /cmdb_ci_business_app_list.do and paste again.");
 
-  async function request(url) {
-    const r = await fetch(url, { credentials: "same-origin", headers: HEADERS });
-    if (!r.ok) {
-      const err = new Error(`HTTP ${r.status} on ${url.split("?")[0]}: ${(await r.text()).slice(0, 200)}`);
-      err.status = r.status;
-      throw err;
-    }
+  const getJson = async (url) => {
+    const r = await fetch(url, { credentials: "same-origin", headers: { Accept: "application/json", "X-UserToken": token } });
+    if (!r.ok) throw new Error(`HTTP ${r.status} on ${url.split("?")[0]}`);
     return r.json();
+  };
+  const table = async (t, query, fields) => {
+    const p = new URLSearchParams({ sysparm_query: query, sysparm_fields: fields, sysparm_limit: 1000,
+      sysparm_display_value: "true", sysparm_exclude_reference_link: "true" });
+    return (await getJson(`/api/now/table/${t}?${p}`)).result || [];
+  };
+
+  // 1. The app's sys_id
+  let appId = APP;
+  if (!/^[0-9a-f]{32}$/.test(APP)) {
+    const apps = await table("cmdb_ci_business_app", `name=${APP}`, "sys_id,name");
+    if (apps.length !== 1) return console.error(`${apps.length} business apps named "${APP}". Use the exact name or the sys_id.`);
+    appId = apps[0].sys_id;
   }
 
-  // Table API: all rows of a query, with pagination
-  async function get(table, query, fields, displayValue = "false") {
-    const rows = [];
-    const limit = 1000;
-    for (let offset = 0; ; offset += limit) {
-      const p = new URLSearchParams({
-        sysparm_query: query, sysparm_fields: fields, sysparm_limit: limit, sysparm_offset: offset,
-        sysparm_display_value: displayValue, sysparm_exclude_reference_link: "true", sysparm_no_count: "true",
-      });
-      const result = (await request(`/api/now/table/${table}?${p}`)).result || [];
-      rows.push(...result);
-      if (result.length < limit) return rows;
-    }
+  // 2. Relationships, as loaded by the Dependency View
+  let rel;
+  try {
+    rel = await getJson(`/api/now/cmdbrelation/relation/${appId}?loadType=flat&sLevel=${LEVELS}`);
+  } catch (e) {
+    return console.error(`Dependency View endpoint refused (${e.message}). Can you open the map in the UI for this app?`);
   }
-  const chunks = (arr, n) => Array.from({ length: Math.ceil(arr.length / n) }, (_, i) => arr.slice(i * n, i * n + n));
-  const val = (v) => (v && typeof v === "object" ? v.value : v) || "";
-  const denied = (e) => e.status === 401 || e.status === 403;
+  window.snRelations = rel; // raw response, to inspect if needed
 
-  // ---------- Relationship sources (tried in order until one works) ----------
-  // Each returns { down: [child ids], up: [parent ids] } for a list of CI ids.
-
-  // A. Table API on cmdb_rel_ci
-  async function relTableApi(ids, wantUp) {
-    const list = ids.join(",");
-    const down = (await get("cmdb_rel_ci", `parentIN${list}`, "child")).map((r) => val(r.child));
-    const up = wantUp ? (await get("cmdb_rel_ci", `childIN${list}`, "parent")).map((r) => val(r.parent)) : [];
-    return { down, up };
+  // 3. Every CI id in the response, then their name/class
+  const ids = [...new Set(JSON.stringify(rel).match(/\b[0-9a-f]{32}\b/g) || [])].filter((id) => id !== appId);
+  const cis = [];
+  for (let i = 0; i < ids.length; i += 100) {
+    cis.push(...await table("cmdb_ci", `sys_idIN${ids.slice(i, i + 100).join(",")}`,
+      "name,sys_class_name,ip_address,operational_status"));
   }
+  cis.sort((a, b) => `${a.sys_class_name}${a.name}`.localeCompare(`${b.sys_class_name}${b.name}`));
 
-  // B. CMDB Instance API (one call per CI; needs the itil role)
-  async function relInstanceApi(ids, wantUp) {
-    const cls = await get("cmdb_ci", `sys_idIN${ids.join(",")}`, "sys_id,sys_class_name");
-    const down = [], up = [];
-    for (const group of chunks(cls, 5)) {
-      await Promise.all(group.map(async (c) => {
-        const res = (await request(`/api/now/cmdb/instance/${c.sys_class_name}/${c.sys_id}`)).result || {};
-        (res.outbound_relations || []).forEach((r) => down.push(val(r.target)));
-        if (wantUp) (res.inbound_relations || []).forEach((r) => up.push(val(r.target)));
-      }));
-    }
-    return { down, up };
-  }
-
-  // C. Legacy JSONv2 processor on the table (uses the UI session)
-  async function relJsonV2(ids, wantUp) {
-    const q = async (query) => {
-      const p = new URLSearchParams({ sysparm_action: "getRecords", sysparm_query: query });
-      const d = await request(`/cmdb_rel_ci.do?JSONv2&${p}`);
-      if (d.error) { const e = new Error(d.error); e.status = 403; throw e; }
-      return d.records || [];
-    };
-    const list = ids.join(",");
-    const down = (await q(`parentIN${list}`)).map((r) => r.child);
-    const up = wantUp ? (await q(`childIN${list}`)).map((r) => r.parent) : [];
-    return { down, up };
-  }
-
-  const sources = [["Table API", relTableApi], ["CMDB Instance API", relInstanceApi], ["JSONv2", relJsonV2]];
-  let source = null;
-  async function relations(ids, wantUp) {
-    if (source) return source[1](ids, wantUp);
-    for (const s of sources) {
-      try {
-        const res = await s[1](ids, wantUp);
-        source = s;
-        console.log(`Reading relationships with: ${s[0]}`);
-        return res;
-      } catch (e) {
-        console.warn(`${s[0]} not usable (${e.status || "error"}), trying next...`);
-      }
-    }
-    throw new Error(
-      "Your account cannot read CI relationships by any method. Ask your ServiceNow admin for read access " +
-      "to cmdb_rel_ci (e.g. the cmdb_read role) or to allow web service access on that table."
-    );
-  }
-
-  // Keep only ids whose class is an application service (used for the upward step)
-  async function onlyServices(ids) {
-    const out = [];
-    for (const c of chunks(ids, 100)) {
-      (await get("cmdb_ci", `sys_idIN${c.join(",")}^sys_class_nameLIKEservice`, "sys_id")).forEach((r) => out.push(r.sys_id));
-    }
-    return out;
-  }
-
-  // 1. Find the business application
-  let apps = await get("cmdb_ci_business_app", `name=${APP}`, "sys_id,name");
-  if (!apps.length) apps = await get("cmdb_ci_business_app", `nameLIKE${APP}`, "sys_id,name");
-  if (!apps.length) { console.error(`No business application matching "${APP}"`); return; }
-  if (apps.length > 1) {
-    console.warn(`${apps.length} business apps match "${APP}". Set APP to one exact name:`);
-    console.table(apps.map((a) => ({ name: a.name })));
-    return;
-  }
-  const app = apps[0];
-  console.log(`Business app: ${app.name} (${app.sys_id})`);
-
-  // 2. Walk relationships
-  const seen = new Set([app.sys_id]);
-  let level = [app.sys_id];
-  let assocOk = true;
-  for (let depth = 1; depth <= MAX_DEPTH && level.length && seen.size < MAX_CIS; depth++) {
-    const next = [];
-    const add = (id) => { if (id && !seen.has(id)) { seen.add(id); next.push(id); } };
-
-    for (const ids of chunks(level, 100)) {
-      const { down, up } = await relations(ids, depth === 1);
-      down.forEach(add);
-      // first level only: also upward, but only to application services
-      // (so we don't climb into capabilities/portfolios and pick up other apps)
-      if (up.length) (await onlyServices([...new Set(up)])).forEach(add);
-      // CIs mapped to application services
-      if (assocOk) {
-        try {
-          (await get("svc_ci_assoc", `service_idIN${ids.join(",")}`, "ci_id")).forEach((r) => add(val(r.ci_id)));
-        } catch (e) {
-          assocOk = false;
-          console.warn("svc_ci_assoc not readable, skipping it:", e.message);
-        }
-      }
-    }
-    console.log(`Level ${depth}: ${next.length} new CIs (total ${seen.size})`);
-    level = next;
-  }
-  if (seen.size >= MAX_CIS) console.warn(`Stopped at ${MAX_CIS} CIs; results may be incomplete. Lower MAX_DEPTH or raise MAX_CIS.`);
-
-  // 3. Keep only servers (and VMs if wanted)
-  const ids = [...seen].filter((id) => id !== app.sys_id);
-  const tables = INCLUDE_VMS ? ["cmdb_ci_server", "cmdb_ci_vm_instance"] : ["cmdb_ci_server"];
-  const servers = [];
-  for (const table of tables) {
-    for (const c of chunks(ids, 100)) {
-      servers.push(...await get(table, `sys_idIN${c.join(",")}`,
-        "name,sys_class_name,ip_address,os,operational_status,environment,support_group", "true"));
-    }
-  }
-  servers.sort((a, b) => String(a.name).localeCompare(String(b.name)));
-
-  console.log(`${servers.length} servers related to "${app.name}"`);
-  console.table(servers);
-
-  // 4. CSV download (";" separator opens directly in French Excel)
-  if (DOWNLOAD_CSV && servers.length) {
-    const cols = ["name", "sys_class_name", "ip_address", "os", "operational_status", "environment", "support_group"];
-    const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-    const csv = "﻿" + [cols.join(";"), ...servers.map((s) => cols.map((c) => esc(s[c])).join(";"))].join("\r\n");
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-    a.download = `servers_${app.name.replace(/[^\w-]+/g, "_")}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  }
-  window.bizAppServers = servers; // available in the console afterwards
-})().catch((e) => console.error("Script failed:", e.message || e));
+  const servers = cis.filter((c) => /server|virtual machine/i.test(c.sys_class_name));
+  console.log(`${cis.length} related CIs, of which ${servers.length} servers/VMs:`);
+  console.table(cis);
+  window.relatedCIs = cis;
+})().catch((e) => console.error("Script failed:", e.message));

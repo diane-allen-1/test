@@ -1,0 +1,48 @@
+const FILTER = "variables__icontains=CODEAP10";   // same filter as your search
+const CONCURRENCY = 5;
+
+async function getAll(url) {
+  const out = [];
+  while (url) {
+    const r = await fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } });
+    if (!r.ok) throw new Error(`${r.status} ${url}`);
+    const d = await r.json();
+    out.push(...d.results);
+    url = d.next;                                   // follow pagination
+  }
+  return out;
+}
+
+// 1. Hosts
+const hosts = await getAll(`/api/v2/hosts/?${FILTER}&page_size=200`);
+console.log(`${hosts.length} hosts`);
+
+// 2. Jobs per host (several at a time)
+const rows = [];
+let i = 0;
+async function worker() {
+  while (i < hosts.length) {
+    const h = hosts[i++];
+    const sums = await getAll(`/api/v2/hosts/${h.id}/job_host_summaries/?page_size=200&order_by=-id`);
+    for (const s of sums) {
+      const j = s.summary_fields.job || {};
+      rows.push({
+        host: h.name, job_id: j.id, job_name: j.name, template: j.job_template_name,
+        job_status: j.status, host_failed: s.failed, ok: s.ok, changed: s.changed,
+        failures: s.failures, unreachable: s.dark, date: s.created,
+      });
+    }
+    console.log(`${i}/${hosts.length} ${h.name}: ${sums.length} jobs`);
+  }
+}
+await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+
+// 3. Download as CSV
+const cols = Object.keys(rows[0] || { host: "" });
+const csv = [cols.join(";"), ...rows.map(r => cols.map(c => `"${String(r[c] ?? "").replace(/"/g, '""')}"`).join(";"))].join("\n");
+const a = Object.assign(document.createElement("a"), {
+  href: URL.createObjectURL(new Blob([csv], { type: "text/csv" })),
+  download: "jobs_per_host.csv",
+});
+a.click();
+console.table(rows.slice(0, 20));

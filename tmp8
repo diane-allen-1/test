@@ -1,0 +1,116 @@
+// ServiceNow: list all servers related to a Business Application.
+// Paste into the browser console (F12) while on a classic page of your instance,
+// e.g. https://<instance>.service-now.com/cmdb_ci_business_app_list.do
+(async () => {
+  // ===== SETTINGS =====
+  const APP = "MyBusinessApp";   // Business application name (exact, or part of it)
+  const MAX_DEPTH = 4;           // relationship levels to follow below the app
+  const MAX_CIS = 5000;          // safety stop
+  const INCLUDE_VMS = true;      // also list VM instances (cmdb_ci_vm_instance)
+  const DOWNLOAD_CSV = true;     // download results as CSV
+  // ====================
+
+  const token =
+    window.g_ck ||
+    document.querySelector("iframe#gsft_main")?.contentWindow?.g_ck ||
+    document.getElementById("sysparm_ck")?.value;
+  if (!token) {
+    console.error("No session token (g_ck) found. Open a classic page such as /cmdb_ci_business_app_list.do and paste again.");
+    return;
+  }
+
+  // GET all rows of a query, with pagination
+  async function get(table, query, fields, displayValue = "false") {
+    const rows = [];
+    const limit = 1000;
+    for (let offset = 0; ; offset += limit) {
+      const p = new URLSearchParams({
+        sysparm_query: query,
+        sysparm_fields: fields,
+        sysparm_limit: limit,
+        sysparm_offset: offset,
+        sysparm_display_value: displayValue,
+        sysparm_exclude_reference_link: "true",
+        sysparm_no_count: "true",
+      });
+      const r = await fetch(`/api/now/table/${table}?${p}`, {
+        credentials: "same-origin",
+        headers: { Accept: "application/json", "X-UserToken": token },
+      });
+      if (!r.ok) throw new Error(`${table}: HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
+      const result = (await r.json()).result || [];
+      rows.push(...result);
+      if (result.length < limit) return rows;
+    }
+  }
+  const chunks = (arr, n) => Array.from({ length: Math.ceil(arr.length / n) }, (_, i) => arr.slice(i * n, i * n + n));
+  const val = (v) => (v && typeof v === "object" ? v.value : v) || "";
+
+  // 1. Find the business application
+  let apps = await get("cmdb_ci_business_app", `name=${APP}`, "sys_id,name");
+  if (!apps.length) apps = await get("cmdb_ci_business_app", `nameLIKE${APP}`, "sys_id,name");
+  if (!apps.length) { console.error(`No business application matching "${APP}"`); return; }
+  if (apps.length > 1) {
+    console.warn(`${apps.length} business apps match "${APP}". Set APP to one exact name:`);
+    console.table(apps.map((a) => ({ name: a.name })));
+    return;
+  }
+  const app = apps[0];
+  console.log(`Business app: ${app.name} (${app.sys_id})`);
+
+  // 2. Walk relationships
+  const seen = new Set([app.sys_id]);
+  let level = [app.sys_id];
+  for (let depth = 1; depth <= MAX_DEPTH && level.length && seen.size < MAX_CIS; depth++) {
+    const next = [];
+    const add = (id) => { if (id && !seen.has(id)) { seen.add(id); next.push(id); } };
+
+    for (const ids of chunks(level, 100)) {
+      const list = ids.join(",");
+      // downward: these CIs are the parent
+      (await get("cmdb_rel_ci", `parentIN${list}`, "child")).forEach((r) => add(val(r.child)));
+      // first level only: also upward, in case the app is the child of its application services
+      // (restricted to service classes, so we don't climb into capabilities/portfolios)
+      if (depth === 1) (await get("cmdb_rel_ci", `childIN${list}^parent.sys_class_nameLIKEservice`, "parent")).forEach((r) => add(val(r.parent)));
+      // CIs mapped to application services
+      try {
+        (await get("svc_ci_assoc", `service_idIN${list}`, "ci_id")).forEach((r) => add(val(r.ci_id)));
+      } catch (e) {
+        if (depth === 1) console.warn("svc_ci_assoc not readable, skipping it:", e.message);
+      }
+    }
+    console.log(`Level ${depth}: ${next.length} new CIs (total ${seen.size})`);
+    level = next;
+  }
+  if (seen.size >= MAX_CIS) console.warn(`Stopped at ${MAX_CIS} CIs; results may be incomplete. Lower MAX_DEPTH or raise MAX_CIS.`);
+
+  // 3. Keep only servers (and VMs if wanted)
+  const ids = [...seen].filter((id) => id !== app.sys_id);
+  const tables = INCLUDE_VMS ? ["cmdb_ci_server", "cmdb_ci_vm_instance"] : ["cmdb_ci_server"];
+  const servers = [];
+  for (const table of tables) {
+    for (const c of chunks(ids, 100)) {
+      const rows = await get(table, `sys_idIN${c.join(",")}`,
+        "name,sys_class_name,ip_address,os,operational_status,environment,support_group", "true");
+      servers.push(...rows);
+    }
+  }
+  servers.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+
+  console.log(`${servers.length} servers related to "${app.name}"`);
+  console.table(servers);
+
+  // 4. CSV download (";" separator opens directly in French Excel)
+  if (DOWNLOAD_CSV && servers.length) {
+    const cols = ["name", "sys_class_name", "ip_address", "os", "operational_status", "environment", "support_group"];
+    const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const csv = "﻿" + [cols.join(";"), ...servers.map((s) => cols.map((c) => esc(s[c])).join(";"))].join("\r\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    a.download = `servers_${app.name.replace(/[^\w-]+/g, "_")}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+  window.bizAppServers = servers; // available in the console afterwards
+})().catch((e) => console.error("Script failed:", e));

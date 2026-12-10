@@ -18,33 +18,103 @@
     console.error("No session token (g_ck) found. Open a classic page such as /cmdb_ci_business_app_list.do and paste again.");
     return;
   }
+  const HEADERS = { Accept: "application/json", "X-UserToken": token };
 
-  // GET all rows of a query, with pagination
+  async function request(url) {
+    const r = await fetch(url, { credentials: "same-origin", headers: HEADERS });
+    if (!r.ok) {
+      const err = new Error(`HTTP ${r.status} on ${url.split("?")[0]}: ${(await r.text()).slice(0, 200)}`);
+      err.status = r.status;
+      throw err;
+    }
+    return r.json();
+  }
+
+  // Table API: all rows of a query, with pagination
   async function get(table, query, fields, displayValue = "false") {
     const rows = [];
     const limit = 1000;
     for (let offset = 0; ; offset += limit) {
       const p = new URLSearchParams({
-        sysparm_query: query,
-        sysparm_fields: fields,
-        sysparm_limit: limit,
-        sysparm_offset: offset,
-        sysparm_display_value: displayValue,
-        sysparm_exclude_reference_link: "true",
-        sysparm_no_count: "true",
+        sysparm_query: query, sysparm_fields: fields, sysparm_limit: limit, sysparm_offset: offset,
+        sysparm_display_value: displayValue, sysparm_exclude_reference_link: "true", sysparm_no_count: "true",
       });
-      const r = await fetch(`/api/now/table/${table}?${p}`, {
-        credentials: "same-origin",
-        headers: { Accept: "application/json", "X-UserToken": token },
-      });
-      if (!r.ok) throw new Error(`${table}: HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
-      const result = (await r.json()).result || [];
+      const result = (await request(`/api/now/table/${table}?${p}`)).result || [];
       rows.push(...result);
       if (result.length < limit) return rows;
     }
   }
   const chunks = (arr, n) => Array.from({ length: Math.ceil(arr.length / n) }, (_, i) => arr.slice(i * n, i * n + n));
   const val = (v) => (v && typeof v === "object" ? v.value : v) || "";
+  const denied = (e) => e.status === 401 || e.status === 403;
+
+  // ---------- Relationship sources (tried in order until one works) ----------
+  // Each returns { down: [child ids], up: [parent ids] } for a list of CI ids.
+
+  // A. Table API on cmdb_rel_ci
+  async function relTableApi(ids, wantUp) {
+    const list = ids.join(",");
+    const down = (await get("cmdb_rel_ci", `parentIN${list}`, "child")).map((r) => val(r.child));
+    const up = wantUp ? (await get("cmdb_rel_ci", `childIN${list}`, "parent")).map((r) => val(r.parent)) : [];
+    return { down, up };
+  }
+
+  // B. CMDB Instance API (one call per CI; needs the itil role)
+  async function relInstanceApi(ids, wantUp) {
+    const cls = await get("cmdb_ci", `sys_idIN${ids.join(",")}`, "sys_id,sys_class_name");
+    const down = [], up = [];
+    for (const group of chunks(cls, 5)) {
+      await Promise.all(group.map(async (c) => {
+        const res = (await request(`/api/now/cmdb/instance/${c.sys_class_name}/${c.sys_id}`)).result || {};
+        (res.outbound_relations || []).forEach((r) => down.push(val(r.target)));
+        if (wantUp) (res.inbound_relations || []).forEach((r) => up.push(val(r.target)));
+      }));
+    }
+    return { down, up };
+  }
+
+  // C. Legacy JSONv2 processor on the table (uses the UI session)
+  async function relJsonV2(ids, wantUp) {
+    const q = async (query) => {
+      const p = new URLSearchParams({ sysparm_action: "getRecords", sysparm_query: query });
+      const d = await request(`/cmdb_rel_ci.do?JSONv2&${p}`);
+      if (d.error) { const e = new Error(d.error); e.status = 403; throw e; }
+      return d.records || [];
+    };
+    const list = ids.join(",");
+    const down = (await q(`parentIN${list}`)).map((r) => r.child);
+    const up = wantUp ? (await q(`childIN${list}`)).map((r) => r.parent) : [];
+    return { down, up };
+  }
+
+  const sources = [["Table API", relTableApi], ["CMDB Instance API", relInstanceApi], ["JSONv2", relJsonV2]];
+  let source = null;
+  async function relations(ids, wantUp) {
+    if (source) return source[1](ids, wantUp);
+    for (const s of sources) {
+      try {
+        const res = await s[1](ids, wantUp);
+        source = s;
+        console.log(`Reading relationships with: ${s[0]}`);
+        return res;
+      } catch (e) {
+        console.warn(`${s[0]} not usable (${e.status || "error"}), trying next...`);
+      }
+    }
+    throw new Error(
+      "Your account cannot read CI relationships by any method. Ask your ServiceNow admin for read access " +
+      "to cmdb_rel_ci (e.g. the cmdb_read role) or to allow web service access on that table."
+    );
+  }
+
+  // Keep only ids whose class is an application service (used for the upward step)
+  async function onlyServices(ids) {
+    const out = [];
+    for (const c of chunks(ids, 100)) {
+      (await get("cmdb_ci", `sys_idIN${c.join(",")}^sys_class_nameLIKEservice`, "sys_id")).forEach((r) => out.push(r.sys_id));
+    }
+    return out;
+  }
 
   // 1. Find the business application
   let apps = await get("cmdb_ci_business_app", `name=${APP}`, "sys_id,name");
@@ -61,22 +131,25 @@
   // 2. Walk relationships
   const seen = new Set([app.sys_id]);
   let level = [app.sys_id];
+  let assocOk = true;
   for (let depth = 1; depth <= MAX_DEPTH && level.length && seen.size < MAX_CIS; depth++) {
     const next = [];
     const add = (id) => { if (id && !seen.has(id)) { seen.add(id); next.push(id); } };
 
     for (const ids of chunks(level, 100)) {
-      const list = ids.join(",");
-      // downward: these CIs are the parent
-      (await get("cmdb_rel_ci", `parentIN${list}`, "child")).forEach((r) => add(val(r.child)));
-      // first level only: also upward, in case the app is the child of its application services
-      // (restricted to service classes, so we don't climb into capabilities/portfolios)
-      if (depth === 1) (await get("cmdb_rel_ci", `childIN${list}^parent.sys_class_nameLIKEservice`, "parent")).forEach((r) => add(val(r.parent)));
+      const { down, up } = await relations(ids, depth === 1);
+      down.forEach(add);
+      // first level only: also upward, but only to application services
+      // (so we don't climb into capabilities/portfolios and pick up other apps)
+      if (up.length) (await onlyServices([...new Set(up)])).forEach(add);
       // CIs mapped to application services
-      try {
-        (await get("svc_ci_assoc", `service_idIN${list}`, "ci_id")).forEach((r) => add(val(r.ci_id)));
-      } catch (e) {
-        if (depth === 1) console.warn("svc_ci_assoc not readable, skipping it:", e.message);
+      if (assocOk) {
+        try {
+          (await get("svc_ci_assoc", `service_idIN${ids.join(",")}`, "ci_id")).forEach((r) => add(val(r.ci_id)));
+        } catch (e) {
+          assocOk = false;
+          console.warn("svc_ci_assoc not readable, skipping it:", e.message);
+        }
       }
     }
     console.log(`Level ${depth}: ${next.length} new CIs (total ${seen.size})`);
@@ -90,9 +163,8 @@
   const servers = [];
   for (const table of tables) {
     for (const c of chunks(ids, 100)) {
-      const rows = await get(table, `sys_idIN${c.join(",")}`,
-        "name,sys_class_name,ip_address,os,operational_status,environment,support_group", "true");
-      servers.push(...rows);
+      servers.push(...await get(table, `sys_idIN${c.join(",")}`,
+        "name,sys_class_name,ip_address,os,operational_status,environment,support_group", "true"));
     }
   }
   servers.sort((a, b) => String(a.name).localeCompare(String(b.name)));
@@ -113,4 +185,4 @@
     a.remove();
   }
   window.bizAppServers = servers; // available in the console afterwards
-})().catch((e) => console.error("Script failed:", e));
+})().catch((e) => console.error("Script failed:", e.message || e));

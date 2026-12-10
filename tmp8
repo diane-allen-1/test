@@ -1,49 +1,55 @@
 (async () => {
-  const APP = "MyBusinessApp"; // business app name, or its sys_id
-  const LEVELS = 3;            // how many relationship levels to load
+  const APP = "MyBusinessApp";   // exact business app name, or its sys_id
+  const EXTRA_TERMS = [];        // other words identifying the app, e.g. ["CODEAP10"]
+  const SAMPLE = 1000;           // servers sampled to discover reference fields
 
   const token = window.g_ck || document.querySelector("iframe#gsft_main")?.contentWindow?.g_ck;
   if (!token) return console.error("No session token found. Open /cmdb_ci_business_app_list.do and paste again.");
 
-  const getJson = async (url) => {
-    const r = await fetch(url, { credentials: "same-origin", headers: { Accept: "application/json", "X-UserToken": token } });
-    if (!r.ok) throw new Error(`HTTP ${r.status} on ${url.split("?")[0]}`);
-    return r.json();
+  const table = async (t, query, fields, extra = {}) => {
+    const p = new URLSearchParams({ sysparm_query: query, sysparm_limit: 1000, sysparm_display_value: "true",
+      sysparm_exclude_reference_link: "true", ...(fields ? { sysparm_fields: fields } : {}), ...extra });
+    const r = await fetch(`/api/now/table/${t}?${p}`, { credentials: "same-origin",
+      headers: { Accept: "application/json", "X-UserToken": token } });
+    if (!r.ok) throw new Error(`HTTP ${r.status} on ${t}`);
+    return (await r.json()).result || [];
   };
-  const table = async (t, query, fields) => {
-    const p = new URLSearchParams({ sysparm_query: query, sysparm_fields: fields, sysparm_limit: 1000,
-      sysparm_display_value: "true", sysparm_exclude_reference_link: "true" });
-    return (await getJson(`/api/now/table/${t}?${p}`)).result || [];
-  };
+  const SHOW = "sys_id,name,sys_class_name,ip_address,operational_status,environment";
 
-  // 1. The app's sys_id
-  let appId = APP;
-  if (!/^[0-9a-f]{32}$/.test(APP)) {
-    const apps = await table("cmdb_ci_business_app", `name=${APP}`, "sys_id,name");
-    if (apps.length !== 1) return console.error(`${apps.length} business apps named "${APP}". Use the exact name or the sys_id.`);
-    appId = apps[0].sys_id;
+  const apps = await table("cmdb_ci_business_app", /^[0-9a-f]{32}$/.test(APP) ? `sys_id=${APP}` : `name=${APP}`, "");
+  if (apps.length !== 1) return console.error(`${apps.length} business apps match "${APP}". Use the exact name or the sys_id.`);
+  const app = apps[0];
+  console.log(`Business app: ${app.name} (${app.sys_id})`);
+
+  const found = new Map();
+  const add = (rows, how) => rows.forEach((s) => {
+    const cur = found.get(s.sys_id);
+    if (cur) cur.matched_by += `, ${how}`;
+    else found.set(s.sys_id, { ...s, matched_by: how });
+  });
+
+  const sample = await table("cmdb_ci_server", "", "", { sysparm_limit: SAMPLE, sysparm_display_value: "all",
+    sysparm_exclude_reference_link: "false" });
+  const refFields = new Set();
+  for (const s of sample) for (const [k, v] of Object.entries(s)) if (v && typeof v === "object" && v.link) refFields.add(k);
+  console.log(`Checking ${refFields.size} reference fields on servers...`);
+  for (const f of refFields) {
+    try { add(await table("cmdb_ci_server", `${f}=${app.sys_id}`, SHOW), `field ${f}`); } catch { }
   }
 
-  // 2. Relationships, as loaded by the Dependency View
-  let rel;
-  try {
-    rel = await getJson(`/api/now/cmdbrelation/relation/${appId}?loadType=flat&sLevel=${LEVELS}`);
-  } catch (e) {
-    return console.error(`Dependency View endpoint refused (${e.message}). Can you open the map in the UI for this app?`);
+  const terms = [...new Set([app.name, app.number, ...EXTRA_TERMS].filter(Boolean))];
+  for (const term of terms) {
+    try { add(await table("cmdb_ci_server", `123TEXTQUERY321=${term}`, SHOW), `text "${term}"`); }
+    catch (e) { console.warn(`Text search for "${term}" not available (${e.message})`); }
   }
-  window.snRelations = rel; // raw response, to inspect if needed
 
-  // 3. Every CI id in the response, then their name/class
-  const ids = [...new Set(JSON.stringify(rel).match(/\b[0-9a-f]{32}\b/g) || [])].filter((id) => id !== appId);
-  const cis = [];
-  for (let i = 0; i < ids.length; i += 100) {
-    cis.push(...await table("cmdb_ci", `sys_idIN${ids.slice(i, i + 100).join(",")}`,
-      "name,sys_class_name,ip_address,operational_status"));
+  const servers = [...found.values()].sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  if (!servers.length) {
+    console.warn("No server field points to this app. The link only exists in CI relationships, which your account can't read. " +
+      "Ask the app owner or someone with CMDB access (role cmdb_read) for the dependency map.");
+    return;
   }
-  cis.sort((a, b) => `${a.sys_class_name}${a.name}`.localeCompare(`${b.sys_class_name}${b.name}`));
-
-  const servers = cis.filter((c) => /server|virtual machine/i.test(c.sys_class_name));
-  console.log(`${cis.length} related CIs, of which ${servers.length} servers/VMs:`);
-  console.table(cis);
-  window.relatedCIs = cis;
+  console.log(`${servers.length} servers linked to "${app.name}" (check the matched_by column):`);
+  console.table(servers);
+  window.appServers = servers;
 })().catch((e) => console.error("Script failed:", e.message));
